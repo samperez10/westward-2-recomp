@@ -18,6 +18,8 @@ signing/
 *.data
 *.dso
 *.RWG
+*.7z
+*.zip
 
 # Android / Gradle
 android/.gradle/

@@ -4,7 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-void ww_exe_dispatch(CpuContext* ctx, uint32_t va);
+void ww2_exe_dispatch(CpuContext* ctx, uint32_t va);
 
 void recomp_dispatch_external(CpuContext* ctx, uint32_t va) {
     WWProcess* p = (WWProcess*)ctx;
@@ -19,7 +19,7 @@ void recomp_dispatch(CpuContext* ctx, uint32_t va) {
         if (__builtin_expect((va & 0xFFFF0000u) == 0x00530000u, 0)) {
             if (ww_securom_f_dispatch((WWProcess*)ctx, va)) return;
         }
-        ww_exe_dispatch(ctx, va);
+        ww2_exe_dispatch(ctx, va);
     } else {
         recomp_dispatch_external(ctx, va);
     }

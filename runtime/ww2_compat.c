@@ -30,3 +30,13 @@ bool ww_gapidraw_get_dc_pixels(WWProcess* p, uint32_t hdc, uint32_t** out_rgba,
     (void)p; (void)hdc; (void)out_rgba; (void)out_w; (void)out_h;
     return false;
 }
+
+/* RDTSC is used by Torque for timing only. Keep it monotonic and, in headless
+ * mode, deterministic: a fixed increment per call means identical runs stay
+ * identical, which matters more than wall-clock accuracy here. */
+void recomp_rdtsc(CpuContext* ctx) {
+    static uint64_t ticks;
+    ticks += 1000ull;
+    ctx->eax = (uint32_t)ticks;
+    ctx->edx = (uint32_t)(ticks >> 32);
+}

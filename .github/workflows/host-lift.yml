@@ -22,17 +22,19 @@ jobs:
           python3 -m pip install --upgrade pip
           python3 -m pip install pefile capstone
 
-      # The retail build is fetched from the archive item, never stored in this
-      # repository or its releases. tools/verify_assets.py fails closed on any
-      # byte difference, so an archive substitution cannot silently change code.
-      - name: Fetch retail build
+      # The retail build is fetched from the assets-ww2 release on this
+      # repository. tools/verify_assets.py fails closed on any byte difference,
+      # so a substituted archive fails the run instead of changing the lift.
+      - name: Download retail archive from assets-ww2 release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          mkdir -p /tmp/ww2
-          curl -sSL --retry 3 --retry-delay 5 -o /tmp/ww2.zip \
-            "https://archive.org/download/westward-ii-heroes-of-the-frontier-pre-installed/Westward%20II%20-%20Heroes%20of%20the%20Frontier.zip"
-          7z x /tmp/ww2.zip -o/tmp/ww2 -y > /dev/null
-          RETAIL="$(dirname "$(find /tmp/ww2 -name 'Westward_II.exe' | head -n 1)")"
+          mkdir -p /tmp/ww2-archive /tmp/ww2
+          gh release download assets-ww2 --dir /tmp/ww2-archive --pattern "*.7z"
+          7z x /tmp/ww2-archive/*.7z -o/tmp/ww2 -y > /dev/null
+          RETAIL="$(dirname "$(find /tmp/ww2 -iname 'Westward_II.exe' | head -n 1)")"
           echo "RETAIL=${RETAIL}" >> "$GITHUB_ENV"
+          ls -la "${RETAIL}"
 
       - name: Verify pinned hashes
         run: python3 tools/verify_assets.py --dir "$RETAIL"
