@@ -1,0 +1,33 @@
+# Build outputs and lifted code (derived from retail binaries - never commit)
+build/
+generated/
+inputs/
+work/
+signing/
+*.apk
+*.aab
+*.p12
+*.jks
+*.keystore
+
+# Retail game data
+*.exe
+*.dll
+*.ww2
+*.zdata
+*.data
+*.dso
+*.RWG
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/app/.cxx/
+android/local.properties
+
+# Python / OS
+__pycache__/
+*.pyc
+.DS_Store
+*.log
