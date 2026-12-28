@@ -1709,11 +1709,19 @@ def lift_module(
     hook_vas=None,
     fn_prefix="",
     optional_seeds=None,
+    securom_peepholes=True,
+    allow_missing_seeds=False,
 ):
-    disc = discover_image(pe, seeds, fn_prefix=fn_prefix, optional_seeds=optional_seeds)
+    disc = discover_image(pe, seeds, fn_prefix=fn_prefix,
+                          securom_peepholes=securom_peepholes,
+                          optional_seeds=optional_seeds)
     missing = (seeds | {disc["oep"]}) - disc["func_entries"]
-    if missing:
+    if missing and not allow_missing_seeds:
         raise ValueError(f"Missing {module} entry points: {sorted(missing)}")
+    if missing:
+        print(f"[lift] {module}: dropped {len(missing)} seed(s) that are not instruction boundaries",
+              flush=True)
+        seeds = seeds - missing
     lifter = Lifter(
         disc,
         static_setjmp_va=static_setjmp_va,
@@ -1907,6 +1915,7 @@ def lift_module(
         "simd_emitted": dict(lifter.simd_emitted),
         "unhandled_mnemonics": dict(lifter.unhandled),
         "imports": manifest_imports,
+        "seeds_dropped": len(missing),
     }
     with open(os.path.join(out_dir, "recomp_manifest.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2)

@@ -27,10 +27,120 @@ def register(op):
     return f"ctx->xmm[{op.reg - x86.X86_REG_XMM0}]"
 
 
+# --- MMX / XMM addressing -------------------------------------------------
+
+def _is_mm(op):
+    return op.type == x86.X86_OP_REG and x86.X86_REG_MM0 <= op.reg <= x86.X86_REG_MM7
+
+
+def _is_xmm(op):
+    return op.type == x86.X86_OP_REG and x86.X86_REG_XMM0 <= op.reg <= x86.X86_REG_XMM7
+
+
+def _reg_bytes(op):
+    return 8 if _is_mm(op) else 16
+
+
+_GPR32 = {
+    x86.X86_REG_EAX: "eax", x86.X86_REG_EBX: "ebx", x86.X86_REG_ECX: "ecx",
+    x86.X86_REG_EDX: "edx", x86.X86_REG_ESI: "esi", x86.X86_REG_EDI: "edi",
+    x86.X86_REG_EBP: "ebp", x86.X86_REG_ESP: "esp",
+}
+
+
+def _addr(lifter, op):
+    if _is_mm(op):
+        return f"&ctx->mm[{op.reg - x86.X86_REG_MM0}]"
+    if _is_xmm(op):
+        return f"&ctx->xmm[{op.reg - x86.X86_REG_XMM0}]"
+    if op.type == x86.X86_OP_REG and op.reg in _GPR32:
+        return f"&ctx->{_GPR32[op.reg]}"
+    if op.type == x86.X86_OP_MEM:
+        return f"(ctx->mem + {lifter.mem_ea(op)})"
+    raise ValueError(f"unsupported SIMD operand type {op.type}")
+
+
+def _width(dst, src):
+    if _is_mm(dst) or _is_mm(src):
+        return 8
+    if _is_xmm(dst) or _is_xmm(src):
+        return 16
+    return 8
+
+
+_PACKED_BIN = {
+    "pand": "simd_pand", "pandn": "simd_pandn", "por": "simd_por", "pxor": "simd_pxor",
+    "paddb": "simd_paddb", "paddw": "simd_paddw", "paddd": "simd_paddd", "paddq": "simd_paddq",
+    "psubb": "simd_psubb", "psubw": "simd_psubw", "psubd": "simd_psubd", "psubq": "simd_psubq",
+    "pmullw": "simd_pmullw", "pmulhw": "simd_pmulhw", "pmaddwd": "simd_pmaddwd",
+    "pcmpeqb": "simd_pcmpeqb", "pcmpgtw": "simd_pcmpgtw",
+    "packssdw": "simd_packssdw", "packuswb": "simd_packuswb",
+    "addps": "simd_addps", "mulps": "simd_mulps",
+    "pfadd": "simd_pfadd", "pfmul": "simd_pfmul",
+}
+
+_UNPACK = {
+    "punpcklbw": (1, 0), "punpcklwd": (2, 0), "punpckldq": (4, 0),
+    "punpckhbw": (1, 1), "punpckhwd": (2, 1), "punpckhdq": (4, 1),
+}
+
+_SHIFTS = {
+    "psllw": "simd_psllw", "pslld": "simd_pslld", "psllq": "simd_psllq",
+    "psrlw": "simd_psrlw", "psrld": "simd_psrld", "psrlq": "simd_psrlq",
+    "psraw": "simd_psraw", "psrad": "simd_psrad",
+}
+
+_MOVES = {
+    "movd": "simd_movd", "movq": "simd_movq", "movss": "simd_movss",
+    "movups": "simd_movups", "movlps": "simd_movlps", "movhps": "simd_movhps",
+}
+
+
 def emit(lifter, insn):
     mnemonic = insn.mnemonic
     ops = insn.operands
+
+    if mnemonic.startswith("prefetch"):
+        return "/* prefetch */"
+    if mnemonic in ("emms", "femms", "pause"):
+        return f"/* {mnemonic} */"
+    if mnemonic in ("sfence", "lfence", "mfence"):
+        return "__sync_synchronize();"
+    if not ops:
+        raise ValueError(f"SIMD instruction with no operands: {mnemonic}")
+
     dst = ops[0]
+
+    if mnemonic in ("stmxcsr", "ldmxcsr"):
+        if mnemonic == "stmxcsr":
+            return lifter.write_op(dst, "ctx->mxcsr", 4)
+        return f"ctx->mxcsr = {lifter.read_op(dst, 4)};"
+
+    if mnemonic in _MOVES:
+        src = ops[1]
+        dw = _reg_bytes(dst) if (_is_mm(dst) or _is_xmm(dst)) else dst.size
+        return f"{_MOVES[mnemonic]}({_addr(lifter, dst)}, {_addr(lifter, src)}, {dw});"
+
+    if mnemonic in _UNPACK:
+        lane, high = _UNPACK[mnemonic]
+        w = _width(dst, ops[1])
+        return f"simd_unpack({_addr(lifter, dst)}, {_addr(lifter, ops[1])}, {w}, {lane}, {high});"
+
+    if mnemonic in _SHIFTS:
+        imm = ops[1].imm
+        w = _width(dst, dst)
+        return f"{_SHIFTS[mnemonic]}({_addr(lifter, dst)}, {imm}, {w});"
+
+    if mnemonic in _PACKED_BIN:
+        src = ops[1]
+        w = _width(dst, src)
+        return f"{_PACKED_BIN[mnemonic]}({_addr(lifter, dst)}, {_addr(lifter, src)}, {w});"
+
+    if mnemonic == "shufps":
+        return (f"simd_shufps({_addr(lifter, dst)}, {_addr(lifter, ops[1])}, {ops[2].imm});")
+
+    if len(ops) < 2:
+        raise ValueError(f"SIMD instruction with {len(ops)} operand(s): {mnemonic}")
     if mnemonic == "stmxcsr":
         return lifter.write_op(dst, "ctx->mxcsr", 4)
     if mnemonic == "ldmxcsr":
