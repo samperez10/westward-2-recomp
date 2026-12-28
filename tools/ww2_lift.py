@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import re
 import json
 import struct
 import sys
@@ -27,6 +28,28 @@ from lift import lift_module
 EXPECTED_SHA256 = "b83f8714ececa4113f6ab34ebeb75b898924b9aa15b5022ff0df3fd65a203f16"
 DEFAULT_TUS = 16
 
+# Entry points the engine resolves by name at runtime. Matches the census.
+API_NAME_RE = re.compile(r"^(?:gl|wgl|glu|al|alc|alut)[A-Z][A-Za-z0-9_]{2,}$")
+
+# Runtime-resolved Win32 names the engine probes. Redbook CD audio, winmm
+# mixing and drive/volume queries are the ones that bite first.
+DYNAMIC_PROBES = {
+    "mciSendStringA", "mciSendCommandA", "mciGetErrorStringA", "mciGetDeviceID",
+    "auxGetDevs", "auxGetNumDevs", "auxGetVolume", "auxSetVolume",
+    "mixerOpen", "mixerClose", "mixerGetNumDevs", "mixerSetControlDetails",
+    "waveOutOpen", "waveOutClose", "waveOutWrite", "waveOutReset",
+    "timeSetEvent", "timeKillEvent", "timeGetDevCaps",
+    "GetVolumeInformationA", "GetFileAttributesA", "GetFileAttributesW",
+    "GetDriveTypeA", "GetLogicalDrives", "SetVolumeLabelA",
+    "ShellExecuteA", "ShellExecuteW", "SHGetFolderPathA",
+    "CoCreateInstance", "CoInitialize", "CoUninitialize", "OleInitialize",
+    "DirectInput8Create", "DirectDrawCreate", "DirectSoundCreate",
+    "GetSystemMetrics", "GetVersion", "GetVersionExA", "GlobalMemoryStatus",
+    "GetDiskFreeSpaceA", "CreateFontA", "CreateFontIndirectA",
+    "wglCreateContext", "wglMakeCurrent", "wglSwapBuffers", "wglGetProcAddress",
+    "wglDeleteContext", "SwapBuffers", "mciGetErrorStringW",
+}
+
 _GOOD_START_MNEMS = {
     "push", "mov", "sub", "lea", "xor", "cmp", "test", "fld", "movzx", "movsx",
     "jmp", "call", "ret", "retn", "and", "or", "inc", "dec", "add", "fldz",
@@ -37,6 +60,35 @@ _BAD_BODY_MNEMS = {
     "arpl", "bound", "aam", "aad", "daa", "das", "aaa", "aas", "into", "les",
     "lds", "salc", "icebp", "ud2",
 }
+
+
+def snapshot(out_dir: Path) -> dict[Path, tuple[int, int, str]]:
+    """Record mtime and content hash of existing output.
+
+    The lift is deterministic, but rewriting 100 MB of C bumps every mtime and
+    makes ninja recompile all translation units. Restoring the old timestamp
+    for byte-identical files turns a re-lift into a no-op for the compiler.
+    """
+    seen: dict[Path, tuple[int, int, str]] = {}
+    if out_dir.is_dir():
+        for f in out_dir.rglob("*"):
+            if f.is_file():
+                st = f.stat()
+                seen[f] = (st.st_mtime_ns, st.st_size, sha256_file(f))
+    return seen
+
+
+def restore_unchanged(before: dict[Path, tuple[int, int, str]]) -> int:
+    import os
+    kept = 0
+    for path, (mtime_ns, size, digest) in before.items():
+        if not path.is_file():
+            continue
+        if path.stat().st_size != size or sha256_file(path) != digest:
+            continue
+        os.utime(path, ns=(mtime_ns, mtime_ns))
+        kept += 1
+    return kept
 
 
 def sha256_file(path: Path) -> str:
@@ -228,6 +280,7 @@ def main() -> int:
           f"(rtti={len(rtti)} tls={len(tls)}) optional={len(optional)} "
           f"(ptr_tables={len(ptr_tables)} cc={len(cc)})", flush=True)
 
+    before = snapshot(args.out / "exe")
     try:
         result = lift_module(
             pe, "exe", args.out / "exe", required, {}, args.tus,
@@ -243,6 +296,10 @@ def main() -> int:
     except RuntimeError as e:
         print(f"[ww2_lift] FAILED: {e}", file=sys.stderr)
         return 1
+
+    kept = restore_unchanged(before)
+    if kept:
+        print(f"[ww2_lift] {kept} output file(s) unchanged, timestamps preserved", flush=True)
 
     header = [
         "#pragma once",
@@ -267,6 +324,73 @@ def main() -> int:
                   "cc": len(cc)},
     })
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+
+    # Torque walks LoadLibrary/GetModuleHandle handles as mapped PE images and
+    # reads their export directories, so the runtime needs a real export table
+    # per fake module. This is the name set those tables are built from.
+    names: set[str] = set()
+    for entry in pe.DIRECTORY_ENTRY_IMPORT:
+        for imp in entry.imports:
+            if imp.name:
+                names.add(imp.name.decode("latin1"))
+    for m in re.finditer(rb"[\x20-\x7e]{4,}", args.exe.read_bytes()):
+        text = m.group(0).decode("latin1")
+        if API_NAME_RE.match(text):
+            names.add(text)
+    # Torque resolves more than GL and OpenAL at runtime and walks these images
+    # itself; anything missing falls back to its own ERROR_CALL_NOT_IMPLEMENTED
+    # stub, which returns 0 and looks like a success. Include the wrapper DLL's
+    # full export set plus the multimedia/shell names the engine probes.
+    gl_wrapper = args.exe.parent / "opengl2d3d.dll"
+    if gl_wrapper.is_file():
+        try:
+            for e in pefile.PE(str(gl_wrapper)).DIRECTORY_ENTRY_EXPORT.symbols:
+                if e.name:
+                    names.add(e.name.decode("latin1"))
+        except Exception as exc:
+            print(f"[ww2_lift] wrapper exports unavailable: {exc}", file=sys.stderr)
+    names.update(DYNAMIC_PROBES)
+    ordered = sorted(names)
+    lines = ["#pragma once",
+             "/* Generated by tools/ww2_lift.py. Names exported by the runtime",
+             " * module images; see runtime/ww2_modules.c. */",
+             f"static const unsigned k_ww2_export_name_count = {len(ordered)};",
+             "static const char* const k_ww2_export_names[] = {"]
+    for n in ordered:
+        lines.append(f'    "{n}",')
+    lines.append("};")
+    (args.out / "exe" / "ww2_export_names.h").write_text("\n".join(lines) + "\n")
+    print(f"[ww2_lift] export names: {len(ordered)}", flush=True)
+
+    # GL arity table from the shipped wrapper's stdcall decorations. Correct
+    # argument counts keep the guest stack balanced for entry points the
+    # runtime has no explicit wrapper for.
+    gl_dll = args.exe.parent / "opengl2d3d.dll"
+    arity: dict[str, int] = {}
+    if gl_dll.is_file():
+        try:
+            gpe = pefile.PE(str(gl_dll))
+            for e in gpe.DIRECTORY_ENTRY_EXPORT.symbols:
+                if not e.name:
+                    continue
+                m = re.fullmatch(r"_([A-Za-z0-9_]+)@(\d+)", e.name.decode("latin1"))
+                if m:
+                    arity[m.group(1)] = int(m.group(2)) // 4
+        except Exception as exc:  # malformed or absent wrapper must not fail the lift
+            print(f"[ww2_lift] gl arity unavailable: {exc}", file=sys.stderr)
+    alines = ["#pragma once",
+              "/* Generated by tools/ww2_lift.py from the shipped opengl2d3d.dll",
+              " * stdcall decorations. Sorted by name; bsearch in ww2_gl.c. */",
+              "typedef struct { const char* name; unsigned char nargs; } WW2GlArity;",
+              "static const WW2GlArity k_ww2_gl_arity[] = {"]
+    if arity:
+        for nm in sorted(arity):
+            alines.append(f'    {{ "{nm}", {arity[nm]} }},')
+    else:
+        alines.append('    { "", 0 }, /* placeholder: no opengl2d3d.dll found */')
+    alines.append("};")
+    (args.out / "exe" / "ww2_gl_arity.h").write_text("\n".join(alines) + "\n")
+    print(f"[ww2_lift] gl arity entries: {len(arity)}", flush=True)
 
     print(f"[ww2_lift] LIFT OK funcs={result['functions']} insns={result['emitted_instructions']} "
           f"tus={result['tus']} simd={sum(result['simd_emitted'].values())} "

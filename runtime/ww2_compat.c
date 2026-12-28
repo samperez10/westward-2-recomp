@@ -1,19 +1,42 @@
 /* Compatibility shims for symbols the ported Westward 1 core still references. */
 #include "ww2_host.h"
 
+#include <strings.h>
+
 /* Westward 1 had SecuROM idiom-F dispatch. Westward II has no SecuROM. */
 bool ww_securom_f_dispatch(WWProcess* p, uint32_t va) {
     (void)p; (void)va;
     return false;
 }
 
-/* GapiDraw is absent from Westward II; its call paths are inert. */
+/* Westward 1 routed these two names to GapiDraw and BASS. Westward II uses
+ * OpenGL and OpenAL instead, so they forward there - but only for the modules
+ * that layer actually owns. Claiming everything is what sent KERNEL32 imports
+ * into the GL handler. */
+static bool is_gl_module(const char* dll) {
+    return !strcasecmp(dll, "opengl32") || !strcasecmp(dll, "opengl32.dll") ||
+           !strcasecmp(dll, "glu32") || !strcasecmp(dll, "glu32.dll") ||
+           !strcasecmp(dll, "opengl2d3d") || !strcasecmp(dll, "opengl2d3d.dll") ||
+           !strcasecmp(dll, "glu2d3d") || !strcasecmp(dll, "glu2d3d.dll");
+}
+
+static bool is_al_module(const char* dll) {
+    return !strcasecmp(dll, "openal32") || !strcasecmp(dll, "openal32.dll") ||
+           !strcasecmp(dll, "wrap_oal") || !strcasecmp(dll, "wrap_oal.dll");
+}
+
 bool ww_gapidraw_call(WWProcess* p, const char* dll, const char* sym) {
-    return ww2_gl_dynamic_call(p, dll, sym);
+    if (!dll || !sym) return false;
+    if (is_gl_module(dll) || is_al_module(dll)) return false;
+    if (!strncmp(sym, "gl", 2) || !strncmp(sym, "wgl", 3))
+        return ww2_gl_dynamic_call(p, dll, sym);
+    return false;
 }
 
 bool ww_bass_call(WWProcess* p, const char* dll, const char* sym) {
-    return ww2_al_dynamic_call(p, dll, sym);
+    if (!dll || !sym) return false;
+    if (is_al_module(dll)) return ww2_al_dynamic_call(p, dll, sym);
+    return false;
 }
 
 uint32_t ww_gapidraw_acquire_surface_dc(WWProcess* p, uint32_t surf_va) {

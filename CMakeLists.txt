@@ -42,7 +42,9 @@ target_compile_options(ww2_core PRIVATE
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/host.c")
     enable_testing()
     add_executable(ww2_host tests/host.c)
-    target_link_libraries(ww2_host PRIVATE ww2_core z m dl pthread)
+    target_link_libraries(ww2_host PRIVATE ww2_core z m dl pthread EGL GL)
+    # keep symbols so a guest fault reports the lifted function name
+    target_link_options(ww2_host PRIVATE -rdynamic)
     if(WW_ASSETS)
         add_test(NAME ww2_boot
             COMMAND ww2_host --assets "${WW_ASSETS}"

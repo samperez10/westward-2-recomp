@@ -6,6 +6,15 @@
 
 void ww2_exe_dispatch(CpuContext* ctx, uint32_t va);
 
+/* Diagnostics for fault reports: the last lifted function entered and the
+ * last import dispatched. A null dereference in guest code is almost always
+ * caused by one of these two returning something unexpected. */
+uint32_t g_ww2_last_va;
+char g_ww2_last_import[192];
+/* Ring of recent imports; the last one alone rarely explains a fault. */
+char g_ww2_import_ring[16][96];
+unsigned g_ww2_import_ring_pos;
+
 void recomp_dispatch_external(CpuContext* ctx, uint32_t va) {
     WWProcess* p = (WWProcess*)ctx;
     if (ww_securom_f_dispatch(p, va)) return;
@@ -14,6 +23,7 @@ void recomp_dispatch_external(CpuContext* ctx, uint32_t va) {
 }
 
 void recomp_dispatch(CpuContext* ctx, uint32_t va) {
+    g_ww2_last_va = va;
     if (va - WW2_EXE_IMAGE_BASE < WW2_EXE_IMAGE_SIZE) {
         // Fast check for the 5 SecuROM Idiom F helpers (0x0053c980..0x0053ddf0)
         if (__builtin_expect((va & 0xFFFF0000u) == 0x00530000u, 0)) {
@@ -28,6 +38,15 @@ void recomp_dispatch(CpuContext* ctx, uint32_t va) {
 void recomp_import_call(CpuContext* ctx, uint32_t iat_va, const char* dll, const char* sym) {
     (void)iat_va;
     WWProcess* p = (WWProcess*)ctx;
+    const uint32_t arg0 = mem_rd32(ctx->mem, ctx->esp + 4u);
+    const uint32_t arg1 = mem_rd32(ctx->mem, ctx->esp + 8u);
+    const uint32_t arg2 = mem_rd32(ctx->mem, ctx->esp + 12u);
+    snprintf(g_ww2_last_import, sizeof(g_ww2_last_import), "%s!%s",
+             dll ? dll : "?", sym ? sym : "?");
+    snprintf(g_ww2_import_ring[g_ww2_import_ring_pos % 16],
+             sizeof(g_ww2_import_ring[0]), "%s!%s(%x,%x,%x)", dll ? dll : "?", sym ? sym : "?",
+             arg0, arg1, arg2);
+    g_ww2_import_ring_pos++;
     if (ww_gapidraw_call(p, dll, sym)) return;
     if (ww_bass_call(p, dll, sym)) return;
     if (ww_zlib_call(p, dll, sym)) return;

@@ -19,7 +19,7 @@ extern "C" {
 #define WW_HEAP_START   0x06000000u
 #define WW_HEAP_LIMIT   0x3C000000u  // ~864 MB guest heap
 #define WW_THUNK_BASE   0x7E000000u
-#define WW_MAX_THUNKS   1024u
+#define WW_MAX_THUNKS   16384u
 
 #define WW_SCREEN_W     800
 #define WW_SCREEN_H     600
@@ -38,6 +38,15 @@ typedef struct {
     char dll[64];
     char name[128];
 } WWThunkEntry;
+
+/* A loaded module: a fixed guest base holding a synthetic PE32 image with a
+ * real export directory. Torque resolves exports by walking these images,
+ * so the handle cannot be a bare integer. See runtime/ww2_modules.c. */
+#define WW2_MOD_MAX 12
+typedef struct {
+    uint32_t base;
+    char name[64];
+} WWModuleEntry;
 
 typedef struct {
     bool used;
@@ -109,6 +118,9 @@ typedef struct WWProcess {
     // Dynamic thunks (GetProcAddress)
     WWThunkEntry thunks[WW_MAX_THUNKS];
     uint32_t thunk_count;
+
+    WWModuleEntry modules[WW2_MOD_MAX];
+    uint32_t module_count;
 
     // Win32 handles & TLS
     WWFileHandle files[WW_MAX_FILES];
@@ -193,6 +205,17 @@ uint32_t ww_heap_realloc(WWProcess* p, uint32_t ptr, uint32_t bytes, bool zero);
 uint32_t ww_heap_size(WWProcess* p, uint32_t ptr);
 bool     ww_heap_free(WWProcess* p, uint32_t ptr);
 uint32_t ww_register_thunk(WWProcess* p, const char* dll, const char* name);
+/* Import helpers shared with runtime/ww2_win32_ext.c */
+uint32_t arg_u32(CpuContext* c, uint32_t idx);
+void ret_stdcall(CpuContext* c, uint32_t nargs, uint32_t ret_val);
+void read_cstr(CpuContext* c, uint32_t va, char* out, size_t cap);
+uint32_t write_cstr(CpuContext* c, uint32_t va, uint32_t cap, const char* s);
+WWFileHandle* get_file(WWProcess* p, uint32_t h);
+bool ww2_win32_ext_call(WWProcess* p, const char* sym);
+
+uint32_t ww_module_load(WWProcess* p, const char* dll);
+const char* ww_module_name(WWProcess* p, uint32_t base);
+bool ww_guest_protect_rw(WWProcess* p, uint32_t va, uint32_t size);
 bool     ww_dispatch_external(WWProcess* p, uint32_t va);
 
 // Timing

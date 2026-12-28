@@ -21,16 +21,16 @@
 
 static pthread_mutex_t g_msg_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static inline uint32_t arg_u32(CpuContext* c, uint32_t idx) {
+uint32_t arg_u32(CpuContext* c, uint32_t idx) {
     return mem_rd32(c->mem, c->esp + 4u + idx * 4u);
 }
 
-static inline void ret_stdcall(CpuContext* c, uint32_t nargs, uint32_t ret_val) {
+void ret_stdcall(CpuContext* c, uint32_t nargs, uint32_t ret_val) {
     c->eax = ret_val;
     c->esp += 4u + nargs * 4u;
 }
 
-static void read_cstr(CpuContext* c, uint32_t va, char* out, size_t cap) {
+void read_cstr(CpuContext* c, uint32_t va, char* out, size_t cap) {
     size_t i = 0;
     if (va) {
         while (i + 1 < cap) {
@@ -42,7 +42,7 @@ static void read_cstr(CpuContext* c, uint32_t va, char* out, size_t cap) {
     out[i] = '\0';
 }
 
-static uint32_t write_cstr(CpuContext* c, uint32_t va, uint32_t cap, const char* s) {
+uint32_t write_cstr(CpuContext* c, uint32_t va, uint32_t cap, const char* s) {
     if (!va || !cap) return 0;
     uint32_t n = 0;
     while (s[n] && n + 1 < cap) {
@@ -345,10 +345,17 @@ void ww_request_quit(WWProcess* p) {
 }
 
 // ---------------- Process Init / WWIM Sparse Image Loader / Run ----------------
+/* Exposed so the module-image builder can map its PE images. */
+bool ww_guest_protect_rw(WWProcess* p, uint32_t va, uint32_t size);
+
 static bool protect_rw(uint8_t* arena, uint32_t va, uint32_t size) {
     uint32_t p0 = va & ~4095u;
     uint32_t p1 = (va + size + 4095u) & ~4095u;
     return mprotect(arena + p0, p1 - p0, PROT_READ | PROT_WRITE) == 0;
+}
+
+bool ww_guest_protect_rw(WWProcess* p, uint32_t va, uint32_t size) {
+    return protect_rw(p->cpu.mem, va, size);
 }
 
 bool ww_process_init(WWProcess* p, uint8_t* arena, const char* assets_dir, const char* save_dir, void* android_asset_mgr) {
@@ -472,7 +479,7 @@ static uint32_t alloc_file(WWProcess* p, FILE* fp, const char* path, bool writab
     return 0xFFFFFFFFu;
 }
 
-static WWFileHandle* get_file(WWProcess* p, uint32_t h) {
+WWFileHandle* get_file(WWProcess* p, uint32_t h) {
     if (h <= 0x00040000u || h >= 0x00040000u + WW_MAX_FILES) return NULL;
     WWFileHandle* fh = &p->files[h - 0x00040000u];
     return fh->used ? fh : NULL;
@@ -959,28 +966,20 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             if (!nm_va) { ret_stdcall(c, 1, WW2_EXE_IMAGE_BASE); return true; }
             char nm[128];
             read_cstr(c, nm_va, nm, sizeof(nm));
-            if (strcasecmp(nm, "KERNEL32.DLL") == 0 || strcasecmp(nm, "kernel32") == 0) ret_stdcall(c, 1, 0x70000000u);
-            else if (strcasecmp(nm, "USER32.DLL") == 0 || strcasecmp(nm, "user32") == 0) ret_stdcall(c, 1, 0x71000000u);
-            else ret_stdcall(c, 1, WW2_EXE_IMAGE_BASE);
+            ret_stdcall(c, 1, ww_module_load(p, nm));
             return true;
         }
         if (!strcmp(sym, "LoadLibraryA")) {
             char nm[128];
             read_cstr(c, arg_u32(c, 0), nm, sizeof(nm));
-            if (strcasecmp(nm, "KERNEL32.DLL") == 0 || strcasecmp(nm, "kernel32") == 0) ret_stdcall(c, 1, 0x70000000u);
-            else if (strcasecmp(nm, "USER32.DLL") == 0 || strcasecmp(nm, "user32") == 0) ret_stdcall(c, 1, 0x71000000u);
-            else if (strcasecmp(nm, "SHELL32.DLL") == 0 || strcasecmp(nm, "shell32") == 0 ||
-                     strcasecmp(nm, "SHFOLDER.DLL") == 0 || strcasecmp(nm, "shfolder") == 0) ret_stdcall(c, 1, 0x73000000u);
-            else ret_stdcall(c, 1, 0x72000000u);
+            ret_stdcall(c, 1, ww_module_load(p, nm));
             return true;
         }
         if (!strcmp(sym, "GetProcAddress")) {
             uint32_t hmod = arg_u32(c, 0), nm_va = arg_u32(c, 1);
             char nm[128];
             read_cstr(c, nm_va, nm, sizeof(nm));
-            const char* dname = (hmod == 0x71000000u) ? "USER32.dll"
-                              : (hmod == 0x73000000u) ? "SHELL32.dll"
-                              : "KERNEL32.DLL";
+            const char* dname = ww_module_name(p, hmod);
             // Return 0 for optional modern Vista+ CRT procs like FlsAlloc/EncodePointer/DecodePointer/IsProcessorFeaturePresent
             if (!strcmp(nm, "FlsAlloc") || !strcmp(nm, "FlsGetValue") || !strcmp(nm, "FlsSetValue") ||
                 !strcmp(nm, "FlsFree") || !strcmp(nm, "EncodePointer") || !strcmp(nm, "DecodePointer") ||
@@ -988,7 +987,14 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
                 ret_stdcall(c, 2, 0u);
                 return true;
             }
-            ret_stdcall(c, 2, ww_register_thunk(p, dname, nm));
+            uint32_t thunk = ww_register_thunk(p, dname, nm);
+            if (thunk == 0) {
+                /* Torque turns a null result into its own stub that returns 0,
+                 * which callers read as success. Never let that pass silently. */
+                fprintf(stderr, "[WW2] GetProcAddress(%s, %s) -> NULL (thunks=%u/%u)\n",
+                        dname, nm, p->thunk_count, (unsigned)WW_MAX_THUNKS);
+            }
+            ret_stdcall(c, 2, thunk);
             return true;
         }
         if (!strcmp(sym, "GetModuleFileNameA")) {
@@ -1418,5 +1424,6 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
         if (!strcmp(sym, "CoInitialize")) { ret_stdcall(c, 1, 0u); return true; }
     }
 
+    if (ww2_win32_ext_call(p, sym)) return true;
     return false;
 }

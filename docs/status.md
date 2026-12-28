@@ -1,69 +1,79 @@
-# Status — lift milestone reached
+# Status
 
-## Gate 0/1: input and census
+## Where the port stands
 
-Input: `Westward_II.exe`, SHA-256 `b83f8714…3f16`, verified by
-`tools/verify_assets.py` (5/5 required files, 5/5 support DLLs).
+The binary boots from the OEP and reaches Torque's platform init, including a
+live OpenGL context and one round of GL device queries. It does not yet reach
+the first frame.
 
-`tools/ww2_census.py` produced `work/`:
+```
+[GL] 4.6 (Compatibility Profile) Mesa 26.3.3 | llvmpipe | FBO 800x600
+OEP 0x006f54e6 → CRT init → GL device probe (GetDC/GetDeviceCaps/ReleaseDC)
+   → Torque Redbook CD-audio init → fault
+```
+
+## Verified
 
 | Item | Result |
 |---|---|
-| Static imports | 183 symbols / 8 DLLs |
-| Dynamic GL names | 385 |
-| Dynamic OpenAL names | 63 |
-| Names not exported by the shipped DLLs | 18 — all optional extensions (ARB compressed textures, NV vertex-array-range, 3DFX gamma, swap-interval, EXT blend) |
-| `.dso` version | 36 in both `assets.ww2` and `common.ww2` |
-| `Westward2_00.data` | `ac dc` container, 44 classes |
+| Input pinning | `tools/verify_assets.py`, 5/5 files + 5/5 DLLs, SHA-256 exact |
+| Census | 183 static imports, 385 GL / 63 OpenAL names, 18 optional-only, DSO v36 |
+| Lift | 40,819 functions, 1,251,608 instructions, 380 SIMD ops, 0 unhandled |
+| Lift determinism | unchanged output keeps its mtime, so a re-lift does not rebuild |
+| Host link | 18 lifted TUs + 11 runtime files |
+| GL on host | surfaceless EGL, mesa compatibility profile, offscreen FBO, readback |
+| CI | `host-lift` green in 4m05s: release download → hash check → lift → build |
 
-The 18 unresolved names matter: they are probes, not requirements. A shim that
-returns NULL for them is behaving correctly.
+## Fixed in this pass
 
-## Gate 2: lift
+1. **Module handles must be real PE images.** Torque does not stop at
+   `GetProcAddress`: it reads `[handle+0x3C]` (`e_lfanew`), walks to the optional
+   header, follows `DataDirectory[0]` and resolves exports by name itself. A bare
+   integer handle faults on the first touch. `runtime/ww2_modules.c` now maps a
+   synthetic PE32 image with a real export directory at each `LoadLibraryA` /
+   `GetModuleHandleA` base.
+2. **Dispatch claimed every DLL.** The Westward 1 GapiDraw/BASS shims were
+   reached first and swallowed `KERNEL32` imports. Both now match only the
+   modules they own.
+3. **Module handles all collapsed to KERNEL32**, so `GetProcAddress` reported the
+   wrong owning DLL. A module table replaced the hardcoded handle test.
+4. **SIMD emitter crashed on zero-operand instructions** and had no MMX, packed
+   single or 3DNow support; Torque uses all three.
+5. **Discovery aborted on any seed that was not an instruction boundary.**
+   Heuristic seeds are now rejected individually and counted in the manifest.
+6. **`securom_peepholes` was never forwarded** from the driver, so Westward 1's
+   SecuROM heuristics ran on a binary that has none.
+7. **81 unimplemented imports** were filled in from the static import set:
+   paths/drives/locale, file times, window plumbing, clipboard, IME hooks,
+   console, winmm, and offline Winsock stubs.
+8. **`GetLogicalDriveStringsA` honours the two-call contract** and writes a
+   double-null-terminated list; a size query returns the required length.
 
-`tools/ww2_lift.py` (16 TUs, SecuROM peepholes disabled):
+## Open bug — the next thing to fix
+
+Torque's Redbook CD-audio init dereferences NULL:
 
 ```
-oep=0x006f54e6  required=5129 (rtti=5128, tls=0)  optional=24302
-LIFT OK  funcs=40819  insns=1251608  simd=2282  unhandled=0  image_bin=5,025,104 B
+GetLogicalDriveStringsA(0, NULL) → 4
+cmp byte [ebp], 0                → fault, ebp = 0
 ```
 
-Generated: 109 MB of C11 across 16 TUs, median function 12 statements,
-18.7% at ≤3 statements.
+`ebp` is the device name, and it is NULL because Torque installed its own
+`ERROR_CALL_NOT_IMPLEMENTED` stub (`push 0x78; call SetLastError; xor eax,eax`)
+for an API it failed to resolve. Our `GetProcAddress` is never called on this
+path — the engine walks our synthetic export tables directly.
 
-**The 40k function count is real, not double-decoded.** Lifting with every
-heuristic seed disabled still yields 40,259 functions / 1,247,259 instructions,
-and 1.25M instructions × ~3 bytes ≈ 3.7 MB, which is the size of `.text`. The
-optional seeds add only 560 functions. Torque is simply template-heavy.
+So the synthetic image is *reachable* (no fault at `e_lfanew` any more) but its
+export directory apparently does not satisfy Torque's walker. The next step is
+to validate `runtime/ww2_modules.c` output against that walker: dump one module
+image to a file during a run and check it with `pefile`, then compare the
+directory fields the guest actually reads (NumberOfNames, AddressOfNames,
+AddressOfNameOrdinals, AddressOfFunctions).
 
-## Bugs found and fixed in the shared lifter
+## Not started
 
-These were latent in `westward-recomp` and only surfaced on this binary:
-
-1. `lift_module()` never forwarded `securom_peepholes`, so the SecuROM
-   heuristics were always on. Now a parameter, disabled here.
-2. Discovery aborted the whole lift when any seed was not an instruction
-   boundary. `allow_missing_seeds` now drops and counts them
-   (`seeds_dropped` in the manifest).
-3. `simd.emit()` threw `IndexError` on any zero-operand instruction routed to
-   it (`emms`, fences).
-4. SIMD coverage assumed a narrow SSE2 subset. Added MMX, packed-single and
-   3DNow (`runtime/ww2_simd.c`, 245 lines, plus `simd.py` dispatch): 35 opcodes.
-
-## Not done yet
-
-- **Nothing has been compiled or run.** The generated C needs the runtime:
-  `CpuContext` (x86 GPRs, `xmm[8]`, `mm[8]`, `mxcsr`, flags), then Win32 core,
-  VFS, GL and OpenAL.
-- `tools/audit_lift.py` (Gate 2 items 2/4/5/6) is not written: import coverage,
-  jump-table bounds, `.text` byte coverage, unlifted prologues.
-- Compile time on device is unknown; 109 MB at `-O2` will be the next real
-  measurement.
-
-## Next
-
-1. `runtime/ww2_runtime.h` — `CpuContext` and memory helpers, derived from
-   `reference/ww1/runtime/recomp_runtime.h`.
-2. Compile all 16 TUs. Expect emit bugs; fix them against the compiler, not by
-   inspection.
-3. VFS (zip) + Win32 core, then host boot to first frame.
+- Audio (`ww2_al.c` is fail-closed)
+- Determinism audit and CTest gates (the ported `host.c` still has Westward 1's
+  frame counts and click flags, so no ctest is registered)
+- Android layer: EGL surface, RTS touch, IME, quick menu
+- APK workflow

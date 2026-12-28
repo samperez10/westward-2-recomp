@@ -69,15 +69,6 @@ static const uint8_t k_font5x7[95][5] = {
     {0x00,0x41,0x36,0x08,0x00},{0x10,0x08,0x08,0x10,0x08},
 };
 
-static inline uint32_t arg_u32(CpuContext* c, uint32_t idx) {
-    return mem_rd32(c->mem, c->esp + 4u + idx * 4u);
-}
-
-static inline void ret_stdcall(CpuContext* c, uint32_t nargs, uint32_t ret_val) {
-    c->eax = ret_val;
-    c->esp += 4u + nargs * 4u;
-}
-
 void ww_gdi_init(WWProcess* p) {
     WWGdiState* g = (WWGdiState*)calloc(1, sizeof(WWGdiState));
     p->gdi_state = g;

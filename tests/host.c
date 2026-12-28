@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include "ww2_host.h"
+#include <execinfo.h>
 #include <signal.h>
+#include <ucontext.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +17,18 @@ static void on_crash_sig(int sig, siginfo_t* si, void* uctx) {
     uintptr_t addr = (uintptr_t)si->si_addr;
     uintptr_t base = g_crash_proc ? (uintptr_t)g_crash_proc->cpu.mem : 0;
     int64_t gva = (int64_t)(addr - base);
+    extern uint32_t g_ww2_last_va;
+    extern char g_ww2_last_import[192];
+    fprintf(stderr, "\n[CRASH] last_fn=0x%08x last_import=%s\n", g_ww2_last_va, g_ww2_last_import);
+    {
+        extern char g_ww2_import_ring[16][96];
+        extern unsigned g_ww2_import_ring_pos;
+        fprintf(stderr, "  recent imports:");
+        unsigned start = g_ww2_import_ring_pos > 16 ? g_ww2_import_ring_pos - 16 : 0;
+        for (unsigned i = start; i < g_ww2_import_ring_pos; i++)
+            fprintf(stderr, " %s", g_ww2_import_ring[i % 16]);
+        fprintf(stderr, "\n");
+    }
     fprintf(stderr, "\n[CRASH] sig=%d si_addr=%p arena=%p guest_va=0x%llx\n",
             sig, si->si_addr, (void*)base, (unsigned long long)gva);
     if (g_crash_proc) {
@@ -44,6 +58,25 @@ static void on_crash_sig(int sig, siginfo_t* si, void* uctx) {
             }
         }
     }
+    /* The interrupted PC is not in backtrace(); read it from the signal context.
+     * addr2line on this address gives the exact lifted instruction line. */
+    ucontext_t* uc = (ucontext_t*)uctx;
+    uintptr_t pc = 0;
+#if defined(__aarch64__)
+    pc = (uintptr_t)uc->uc_mcontext.pc;
+#elif defined(__x86_64__)
+    pc = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+#endif
+    fprintf(stderr, "  fault_pc=0x%lx\n", (unsigned long)pc);
+    { void* one[1];
+      one[0] = (void*)pc;
+      char** sym = backtrace_symbols(one, 1);
+      if (sym && sym[0]) fprintf(stderr, "  fault_sym=%s\n", sym[0]); }
+    /* Host PC symbols name the lifted function that faulted. */
+    void* frames[32];
+    int nframes = backtrace(frames, 32);
+    fprintf(stderr, "  backtrace:\n");
+    backtrace_symbols_fd(frames, nframes, 2);
     fflush(stderr);
     _exit(128 + sig);
 }
