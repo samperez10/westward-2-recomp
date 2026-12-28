@@ -21,14 +21,17 @@ Copy everything below into DeepSeek (or point it to this file).
 | Packing / DRM | **NONE** — plain 4-section MSVC PE32 (`.text`, `.rdata`, `.data`, `.rsrc`). **Drop all SecuROM code** (`securom_peepholes=False`). |
 | ImageBase / OEP / Size | `0x00400000` / RVA `0x002F54E6` (VA `0x006F54E6`) / `SizeOfImage = 0x00612000` (`.text` VSz `0x38B792`) |
 | Static Imports | **183 symbols / 8 DLLs**: `KERNEL32` (100), `USER32` (36), `WSOCK32` (23), `GDI32` (11), `WINMM` (8), `IMM32` (3), `ADVAPI32` (1), `SHLWAPI` (1) |
-| Dynamic Imports | **OpenGL 1.x** (`opengl32.dll` / `opengl2d3d.dll` / `glu2d3d.dll` via `LoadLibraryA` + `GetProcAddress`/`wglGetProcAddress`) and **OpenAL** (`OpenAL32.dll` via `LoadLibraryA` + `GetProcAddress`) |
+| Dynamic Imports | **GL:** 385 names, resolved by name from `opengl32`/`glu32` or `opengl2d3d.dll`/`glu2d3d.dll` (no `wglGetProcAddress` string). **OpenAL:** 63 names, resolved by name; no `OpenAL32.dll` literal exists. See the export-naming note below. |
 | Engine & Scripts | Sandlot-modified **Torque Game Engine** (`DSO v36` bytecode: `368` `.cs.dso` in `assets.ww2`, `198` in `common.ww2`, zero `.cs` source) |
 | Containers | `assets.ww2` (plain ZIP, 2,524 files), `common.ww2` (plain ZIP, 198 files), `Westward2_00.data` (`ac dc 00 00` + u32 count + `path\0` + u32 off + u32 sz) |
 
 ### Architecture Decision (Locked — Do NOT Waste Time Rebuilding Stock Torque)
 Use **Hybrid Static Recompilation (Plan Option C)**:
 1. **Static-lift `Westward_II.exe` -> C11** using `tools/lift.py` (`securom_peepholes=False`, `16`–`24` parallel TUs so Clang compiles fast and scales cleanly). This guarantees 100% fidelity with Sandlot's modified Torque VM and `DSO v36` scripts.
-2. **Graphics:** Route dynamic `opengl32.dll` / `wgl*` / `glu*` thunks to **gl4es** (GL 1.x fixed-function -> OpenGL ES 2.0 on Android; native GL/Mesa/EGL on headless Linux host). Never hand-write a GL 1.x software rasterizer.
+2. **Graphics:** Route dynamic GL thunks to **gl4es** (GL 1.x fixed-function -> OpenGL ES 2.0). Never hand-write a GL 1.x software rasterizer.
+   - **DLL names (measured):** the exe contains `opengl32`, `glu32`, `opengl2d3d.dll` and `glu2d3d.dll`. Export under all four; the shipped install resolves the `*2d3d` pair.
+   - **Export naming (measured):** `opengl2d3d.dll` exports 761 names — **379 undecorated and 380 decorated** (`glAccum` *and* `_glAccum@8`). `GetProcAddress` is exact, so a shim exporting only one form fails at startup. `OpenAL32.dll` is 93 exports, all undecorated (cdecl).
+   - **Host GL:** there is no desktop GL on Android/Termux. The host path must be EGL surfaceless + GLES2, same as Android.
 3. **Audio:** Route dynamic `OpenAL32.dll` (`al*`/`alc*`) thunks to `third_party/miniaudio.h` + `stb_vorbis.c` (modeling `reference/ww1/runtime/ww_bass.c`).
 4. **Networking (`WSOCK32`):** Clean non-blocking offline stubs returning `SOCKET_ERROR` / `WSAEHOSTUNREACH` / `WSAENETDOWN` (never block or hang).
 
@@ -47,6 +50,7 @@ In Torque C++ binaries, hundreds of functions are NEVER called directly — they
    - All **CRT static initializer tables** (`_initterm` function pointer arrays in `.rdata`/`.data` — this triggers Torque's `ConsoleConstructor` registration!)
    - All **non-RTTI function pointer tables / clusters** in `.rdata` and `.data` (any 4-byte aligned value inside `.text` pointing to a valid function entry)
 3. **Exhaustive Optional Sweep (`optional_seeds` via `lift.py`'s Phase 2 `is_clean_speculative`):**
+   **Measured caveat:** here the heuristic seeds add only 560 functions on top of required seeds (40,819 vs 40,259), so they are not the coverage driver. Keep them out of `required`: discovery aborts when a required seed is not an instruction boundary.
    - Sweep **every 16-byte `0xCC`-padded** (and `0x90`/`0xC3`-preceded) function entry across `.text` (`0x00401000..0x0078C792`), rejecting inline jump-table pointers and invalid/privileged opcodes.
    - Pass them as `optional_seeds` to `lift_module(..., optional_seeds=cc_targets)` (already supported in `tools/lift.py`) so mid-instruction `0xCC` bytes are safely skipped while **100% of hidden callbacks, Torque script bindings, and vtable overrides are lifted on Day 1**.
 
@@ -54,6 +58,7 @@ In Torque C++ binaries, hundreds of functions are NEVER called directly — they
 Write `tools/audit_lift.py` and run it **immediately after `ww2_lift.py`** (must exit non-zero on failure):
 1. **0 unhandled mnemonics** (`sum(unhandled_mnemonics.values()) == 0`).
 2. **100% static import coverage (`183/183`):** Parse `generated/exe/recomp_imports.c` and cross-check every single `DLL!Symbol` against `runtime/*.c`. Fail if even 1 import is unimplemented.
+   **Sequencing:** this cannot pass right after the lift — the runtime does not exist yet. Report it in Gate 2, assert it in Step 4.
 3. **100% dynamic import census BEFORE first boot:** Scan `Westward_II.exe` `.rdata` & lifted C for every string literal passed to `GetProcAddress` / `wglGetProcAddress` (`gl*`, `wgl*`, `glu*`, `al*`, `alc*`, `kernel32`/`user32` optional procs). Dump the complete inventory to `work/dynamic_imports.json` and cross-check against your runtime thunk table so you know the exact GL 1.x + OpenAL call set up front.
 4. **0 short/truncated switch jump tables:** Check every `switch (` in `generated/exe/recomp_*.c` against its preceding `cmp` bound (accounting for 2-level byte-indexed tables).
 5. **High `.text` byte coverage + 0 unlifted real prologues:** Compute `% of non-padding bytes in .text covered by lifted instructions` (target `>= 93%`), verify `0` unlifted `.rdata`/`.data` function-pointer clusters, and verify `0` unlifted clean function prologues (`55 8b ec`, `6a ff 68`, `83 ec`, `81 ec`, `56 8b`, `53 8b`).
