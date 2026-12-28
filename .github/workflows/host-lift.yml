@@ -1,0 +1,68 @@
+name: Host lift and build
+
+on:
+  push:
+    branches: [master, main]
+    paths-ignore: ['**/*.md', 'docs/**', 'reference/**']
+  pull_request:
+    paths-ignore: ['**/*.md', 'docs/**', 'reference/**']
+  workflow_dispatch:
+
+jobs:
+  lift-and-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake clang zlib1g-dev p7zip-full
+          python3 -m pip install --upgrade pip
+          python3 -m pip install pefile capstone
+
+      # The retail build is fetched from the archive item, never stored in this
+      # repository or its releases. tools/verify_assets.py fails closed on any
+      # byte difference, so an archive substitution cannot silently change code.
+      - name: Fetch retail build
+        run: |
+          mkdir -p /tmp/ww2
+          curl -sSL --retry 3 --retry-delay 5 -o /tmp/ww2.zip \
+            "https://archive.org/download/westward-ii-heroes-of-the-frontier-pre-installed/Westward%20II%20-%20Heroes%20of%20the%20Frontier.zip"
+          7z x /tmp/ww2.zip -o/tmp/ww2 -y > /dev/null
+          RETAIL="$(dirname "$(find /tmp/ww2 -name 'Westward_II.exe' | head -n 1)")"
+          echo "RETAIL=${RETAIL}" >> "$GITHUB_ENV"
+
+      - name: Verify pinned hashes
+        run: python3 tools/verify_assets.py --dir "$RETAIL"
+
+      - name: Static lift
+        run: python3 tools/ww2_lift.py "$RETAIL/Westward_II.exe" -o generated --tus 16
+
+      - name: Configure
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_C_FLAGS="-O1" \
+            -DWW_ASSETS="$RETAIL"
+
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Lift statistics
+        run: |
+          python3 - <<'PY'
+          import json
+          m = json.load(open('generated/exe/recomp_manifest.json'))
+          print({k: m[k] for k in ('functions', 'emitted_instructions',
+                                   'unhandled_mnemonics', 'seeds_dropped')})
+          print('input', m['input_sha256'][:16])
+          PY
+
+      - name: Upload host binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: ww2-host
+          path: build/ww2_host
+          if-no-files-found: warn
