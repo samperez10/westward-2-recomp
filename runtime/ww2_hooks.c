@@ -18,7 +18,11 @@
  *   - 0x008ec3dc : float MoveManager::mBackwardAction ($mvBackwardAction)
  *   - 0x008ec3e8 : float MoveManager::mLeftAction ($mvLeftAction)
  *   - 0x008ec3ec : float MoveManager::mRightAction ($mvRightAction)
+ *   - 0x008694c8 : float gTextScaleX/Y (sub_601540)
+ *   - 0x008694d0 : float gIconScaleX/Y (sub_601540)
+ *   - 0x008694d8 : float gTextBaseW/H, 0x008694e0 : float gIconBaseW/H (sub_602220/250)
  *   - 0x00991834 : Point2I Platform::windowSize (w, h) (sub_601530 / sub_601540)
+ *   - SLImage+0x6c: uint8_t mVisible, +0x124: uint8_t mDisabled, +0x125: uint8_t mLocked (sub_4b1ef0)
  *   - Play+0x1dc : float PlayGui::mForceFOV in degrees (sub_4a6b00 @ 0x4a70c5)
  *   - Play+0x1f0 : float PlayGui::mLastCameraQuery.fov in radians (sub_4a6b00 @ 0x4a70bb)
  */
@@ -37,6 +41,14 @@
 #define WW2_VA_MV_BACKWARD        0x008ec3dcu
 #define WW2_VA_MV_LEFT            0x008ec3e8u
 #define WW2_VA_MV_RIGHT           0x008ec3ecu
+#define WW2_VA_TEXT_SCALE_X       0x008694c8u
+#define WW2_VA_TEXT_SCALE_Y       0x008694ccu
+#define WW2_VA_ICON_SCALE_X       0x008694d0u
+#define WW2_VA_ICON_SCALE_Y       0x008694d4u
+#define WW2_VA_TEXT_BASE_W        0x008694d8u
+#define WW2_VA_TEXT_BASE_H        0x008694dcu
+#define WW2_VA_ICON_BASE_W        0x008694e0u
+#define WW2_VA_ICON_BASE_H        0x008694e4u
 #define WW2_VA_WINDOW_W           0x00991834u
 #define WW2_VA_WINDOW_H           0x00991838u
 
@@ -90,6 +102,8 @@ static bool g_trace_gui = false;
 static float g_base_play_fov_rad = 0.0f;
 static uint32_t g_wide_play_va = 0u;
 static int32_t g_wide_applied_w = 0;
+static uint32_t g_rot_play_va = 0u;
+static uint32_t g_rot_btn_va[3] = { 0u, 0u, 0u };
 
 void ww2_hooks_reset(void) {
     g_pad_was_active = false;
@@ -100,6 +114,71 @@ void ww2_hooks_reset(void) {
     g_base_play_fov_rad = 0.0f;
     g_wide_play_va = 0u;
     g_wide_applied_w = 0;
+    g_rot_play_va = 0u;
+    g_rot_btn_va[0] = g_rot_btn_va[1] = g_rot_btn_va[2] = 0u;
+}
+
+/* Locate Westward II's native BuildingRotate1/2/3 SLImage controls inside PlayGui
+ * (verified in client/ui/playGui.gui.dso & client/scripts/client_building.cs.dso).
+ * Cached once per PlayGui instance so per-frame checking is O(1). */
+static void scan_rotate_buttons_recursive(WWProcess* p, uint32_t node_va, int depth) {
+    if (depth > 4 || !va_readable(node_va, 0x44u)) return;
+    if (g_rot_btn_va[0] && g_rot_btn_va[1] && g_rot_btn_va[2]) return;
+    uint8_t* mem = p->cpu.mem;
+    int32_t count = (int32_t)mem_rd32(mem, node_va + 0x38u);
+    uint32_t list_va = mem_rd32(mem, node_va + 0x40u);
+    if (count <= 0 || count > 256 || !va_readable(list_va, (uint32_t)count * 4u)) return;
+    for (int32_t i = 0; i < count; i++) {
+        uint32_t cva = mem_rd32(mem, list_va + (uint32_t)i * 4u);
+        if (!va_readable(cva, 0x44u)) continue;
+        char cname[64];
+        if (read_sim_name(p, cva, cname, sizeof(cname))) {
+            if (strcmp(cname, "BuildingRotate1") == 0)      g_rot_btn_va[0] = cva;
+            else if (strcmp(cname, "BuildingRotate2") == 0) g_rot_btn_va[1] = cva;
+            else if (strcmp(cname, "BuildingRotate3") == 0) g_rot_btn_va[2] = cva;
+        }
+        scan_rotate_buttons_recursive(p, cva, depth + 1);
+        if (g_rot_btn_va[0] && g_rot_btn_va[1] && g_rot_btn_va[2]) return;
+    }
+}
+
+static bool query_can_rotate_building(WWProcess* p, uint32_t play_va) {
+    if (!p || !play_va) return false;
+    if (g_rot_play_va != play_va || (!g_rot_btn_va[0] && !g_rot_btn_va[1] && !g_rot_btn_va[2])) {
+        g_rot_play_va = play_va;
+        g_rot_btn_va[0] = g_rot_btn_va[1] = g_rot_btn_va[2] = 0u;
+        scan_rotate_buttons_recursive(p, play_va, 0);
+    }
+    uint8_t* mem = p->cpu.mem;
+    for (int i = 0; i < 3; i++) {
+        uint32_t bva = g_rot_btn_va[i];
+        if (va_readable(bva, 0x128u)) {
+            uint8_t vis  = mem_rd8(mem, bva + 0x6cu);
+            uint8_t dis  = mem_rd8(mem, bva + 0x124u);
+            uint8_t lock = mem_rd8(mem, bva + 0x125u);
+            if (vis != 0u && dis == 0u && lock == 0u) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* Mirror Torque's Platform::setWindowSize (sub_601540) verbatim so SLImage / SLTextImage
+ * sprite draw dimensions (gIconScaleX/Y) stay 1:1 synchronized with resized mBounds hitboxes! */
+static void ww2_set_window_size_and_scales(uint8_t* mem, int32_t w, int32_t h) {
+    mem_wr32(mem, WW2_VA_WINDOW_W, (uint32_t)w);
+    mem_wr32(mem, WW2_VA_WINDOW_H, (uint32_t)h);
+    if (va_readable(WW2_VA_TEXT_SCALE_X, 0x20u)) {
+        float base_tw = mem_rd_f32(mem, WW2_VA_TEXT_BASE_W);
+        float base_th = mem_rd_f32(mem, WW2_VA_TEXT_BASE_H);
+        float base_iw = mem_rd_f32(mem, WW2_VA_ICON_BASE_W);
+        float base_ih = mem_rd_f32(mem, WW2_VA_ICON_BASE_H);
+        if (base_tw > 1.0f) mem_wr_f32(mem, WW2_VA_TEXT_SCALE_X, (float)w / base_tw);
+        if (base_th > 1.0f) mem_wr_f32(mem, WW2_VA_TEXT_SCALE_Y, (float)h / base_th);
+        if (base_iw > 1.0f) mem_wr_f32(mem, WW2_VA_ICON_SCALE_X, (float)w / base_iw);
+        if (base_ih > 1.0f) mem_wr_f32(mem, WW2_VA_ICON_SCALE_Y, (float)h / base_ih);
+    }
 }
 
 /* Smoothly apply the 360-degree analog camera pad directly to Torque's MoveManager
@@ -243,12 +322,11 @@ static void ww2_hooks_sync_widescreen(WWProcess* p, uint32_t canvas_va) {
             last_fov_rad > 0.1f && last_fov_rad < 2.8f) {
             g_base_play_fov_rad = last_fov_rad;
         }
-        // Only widen once base FOV is captured (or fallback 45 deg = 0.7854 rad after frame 2)
+        // Only widen once base FOV is captured
         float base_rad = g_base_play_fov_rad;
         if (base_rad > 0.1f) {
-            if (cur_win_w != desired_w) {
-                mem_wr32(mem, WW2_VA_WINDOW_W, (uint32_t)desired_w);
-                mem_wr32(mem, WW2_VA_WINDOW_H, (uint32_t)cur_win_h);
+            if (cur_win_w != desired_w || g_wide_applied_w != desired_w) {
+                ww2_set_window_size_and_scales(mem, desired_w, cur_win_h);
                 g_wide_applied_w = desired_w;
             }
             p->screen_w = desired_w;
@@ -267,8 +345,7 @@ static void ww2_hooks_sync_widescreen(WWProcess* p, uint32_t canvas_va) {
         }
         if (g_wide_applied_w > 1024 || cur_win_w != 1024) {
             if (cur_win_w > 1024 && desired_w == 1024) {
-                mem_wr32(mem, WW2_VA_WINDOW_W, 1024u);
-                mem_wr32(mem, WW2_VA_WINDOW_H, 768u);
+                ww2_set_window_size_and_scales(mem, 1024, 768);
                 p->screen_w = 1024;
                 p->screen_h = 768;
             }
@@ -370,12 +447,18 @@ void ww2_hooks_tick(WWProcess* p) {
     // 3. Strict Gameplay-Only Touch Gate:
     //    PlayGui MUST be the active root content control AND no modal dialog/pause
     //    menu may be open AND no text box may be focused.
-    bool in_play = (strcmp(root_name, "PlayGui") == 0) && !has_modal && !p->ime_visible;
+    bool on_play = (strcmp(root_name, "PlayGui") == 0);
+    if (!on_play) {
+        g_rot_play_va = 0u;
+        g_rot_btn_va[0] = g_rot_btn_va[1] = g_rot_btn_va[2] = 0u;
+    }
+    bool in_play = on_play && !has_modal && !p->ime_visible;
     p->in_gameplay_gui = in_play;
     // Detect active 3D building/tool blueprint attached to cursor (PlayGui::attachObject -> 0x0088ba38)
     uint32_t attached_va = va_readable(WW2_VA_ATTACHED_OBJ, 4u)
         ? mem_rd32(mem, WW2_VA_ATTACHED_OBJ) : 0u;
     p->placing_building = in_play && (attached_va != 0u);
+    p->can_rotate_building = p->placing_building && query_can_rotate_building(p, root_va);
     if (in_play) {
         p->last_gameplay_frame = p->frame_count;
     } else {
@@ -410,5 +493,6 @@ uint32_t ww_get_ui_state(WWProcess* p) {
     if (p->in_gameplay_gui) st |= WW_STATE_IN_GAME;
     if (p->first_nonblack_presented) st |= WW_STATE_FIRST_FRAME;
     if (p->placing_building) st |= WW_STATE_PLACING_BLDG;
+    if (p->can_rotate_building) st |= WW_STATE_CAN_ROTATE_BLDG;
     return st;
 }

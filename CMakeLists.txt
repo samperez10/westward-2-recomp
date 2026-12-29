@@ -158,5 +158,12 @@ else()
                              --save "${CMAKE_BINARY_DIR}/test_saves_touch"
                              --touch-tap
                              --frames 8000)
+
+        add_test(NAME ww2_wide_dialog
+            COMMAND ww2_host --assets "${WW_ASSETS}" ${_WW_FL_ARGS}
+                             --image "${WW_GEN_DIR}/exe/image.bin"
+                             --save "${CMAKE_BINARY_DIR}/test_saves_wide"
+                             --wide-dialog
+                             --frames 8000)
     endif()
 endif()

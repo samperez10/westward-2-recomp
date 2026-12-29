@@ -317,10 +317,11 @@ static inline uint32_t pack_lparam_xy(int32_t x, int32_t y) {
 void ww_inject_mouse_move(WWProcess* p, int32_t gx, int32_t gy, bool touching) {
     int32_t sw = p->screen_w > 0 ? p->screen_w : WW_SCREEN_W;
     int32_t sh = p->screen_h > 0 ? p->screen_h : WW_SCREEN_H;
-    // On pure touch release, silently park the idle pointer at screen center so Torque's
-    // PC mouse edge-scroll (PlayGui::handleCameraMove) never stays latched at an edge!
-    // Skip center-park while placing a building blueprint so the ghost stays right where aimed.
-    if (!touching && p->touch_mode && !p->hw_mouse_active && !p->placing_building) {
+    // On pure touch release during active gameplay, silently park the idle pointer at screen
+    // center so Torque's PC mouse edge-scroll (PlayGui::handleCameraMove) never stays latched
+    // at a map edge. Skip in menus/modal dialogs (no edge-scroll exists; preserves button hover
+    // & focus cleanly) and while placing a building blueprint (keeps ghost right where aimed).
+    if (!touching && p->touch_mode && !p->hw_mouse_active && p->in_gameplay_gui && !p->placing_building) {
         gx = sw / 2;
         gy = sh / 2;
     }

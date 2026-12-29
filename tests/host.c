@@ -112,6 +112,8 @@ typedef struct {
     bool touch_tap_mode;
     bool clean_exit_mode;
     bool check_sandbox_mode;
+    bool wide_dialog_mode;
+    int  wide_width;
 
     // Automated scenario state machine
     int stage;
@@ -123,6 +125,8 @@ typedef struct {
     bool saw_cursor_hidden;
     bool saw_analog_pan;
     bool saw_exit_dialog;
+    bool saw_wide_game_menu;
+    bool saw_wide_save_dialog;
     bool want_snapshot_now;
     char snapshot_tag[64];
 } HostCtx;
@@ -338,9 +342,51 @@ static void step_automation(HostCtx* hc, uint64_t f) {
                 snprintf(hc->snapshot_tag, sizeof(hc->snapshot_tag), touch ? "touch_after" : "click_after");
                 hc->stage = 22;
                 hc->stage_frame = f;
-            } else if (hc->stage == 22 && f >= hc->stage_frame + 2) {
-                ww2_exit_unwind(p, 0);
+                } else if (hc->stage == 22 && f >= hc->stage_frame + 2) {
+                if (hc->wide_dialog_mode) {
+                    // Press ESC in Wide 16:9 to open GameMenuGui and verify 1-tap SaveButton responsiveness
+                    fprintf(stderr, "[host] WideDialog: pressing ESC in %dx%d at frame %llu\n",
+                            p->screen_w, p->screen_h, (unsigned long long)f);
+                    ww_inject_key(p, 0x1Bu, true);
+                    ww_inject_key(p, 0x1Bu, false);
+                    hc->stage = 30;
+                    hc->stage_frame = f;
+                } else {
+                    ww2_exit_unwind(p, 0);
+                }
             }
+        }
+    }
+
+    // 3. Wide 16:9 / Full Wide in-game modal dialog 1-tap verification (GameMenuGui -> SaveGameGui)
+    if (hc->wide_dialog_mode && hc->stage >= 30) {
+        if (hc->stage == 30 && strcmp(top, "GameMenuGui") == 0) {
+            hc->saw_wide_game_menu = true;
+            hc->stage = 31;
+            hc->stage_frame = f;
+            hc->want_snapshot_now = true;
+            snprintf(hc->snapshot_tag, sizeof(hc->snapshot_tag), "wide_game_menu");
+        } else if (hc->stage == 31 && strcmp(top, "GameMenuGui") == 0 && f >= hc->stage_frame + 18) {
+            // SaveButton in 1024x768 is pos=(420,250) ext=(198,55) -> center (519, 277) scaled to screen_w
+            int32_t sx = (519 * p->screen_w) / 1024;
+            int32_t sy = 277;
+            fprintf(stderr, "[host] WideDialog: single tap SaveButton (%d, %d) in %dx%d at frame %llu\n",
+                    sx, sy, p->screen_w, p->screen_h, (unsigned long long)f);
+            inject_click(p, sx, sy, true);
+            hc->stage = 32;
+            hc->stage_frame = f;
+        } else if (hc->stage == 32 && (strcmp(top, "saveGameGui") == 0 || strcmp(top, "SaveGameGui") == 0)) {
+            hc->saw_wide_save_dialog = true;
+            hc->stage = 33;
+            hc->stage_frame = f;
+            hc->want_snapshot_now = true;
+            snprintf(hc->snapshot_tag, sizeof(hc->snapshot_tag), "wide_save_dialog");
+        } else if (hc->stage == 33 && f >= hc->stage_frame + 2) {
+            ww2_exit_unwind(p, 0);
+        } else if (hc->stage == 32 && f >= hc->stage_frame + 60) {
+            snprintf(p->last_error, sizeof(p->last_error),
+                     "WideDialog: 1-tap SaveButton did not open SaveGameGui (top=%s)", top);
+            ww2_exit_unwind(p, 1);
         }
     }
 }
@@ -392,6 +438,8 @@ int main(int argc, char** argv) {
     bool touch_tap = false;
     bool clean_exit = false;
     bool check_sandbox = false;
+    bool wide_dialog = false;
+    int  wide_width = getenv("WW2_WIDE_WIDTH") ? atoi(getenv("WW2_WIDE_WIDTH")) : 0;
     bool no_readback = false;
     bool trace_imports = false, trace_gl = false, trace_al = false, trace_vfs = false;
 
@@ -407,6 +455,8 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--touch-tap")) touch_tap = true;
         else if (!strcmp(argv[i], "--clean-exit")) clean_exit = true;
         else if (!strcmp(argv[i], "--sandbox")) check_sandbox = true;
+        else if (!strcmp(argv[i], "--wide-dialog")) { wide_dialog = true; touch_tap = true; if (wide_width < 1280) wide_width = 1366; }
+        else if (!strcmp(argv[i], "--wide-width") && i + 1 < argc) wide_width = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--no-readback")) no_readback = true;
         else if (!strcmp(argv[i], "--trace-imports")) trace_imports = true;
         else if (!strcmp(argv[i], "--trace-gl")) trace_gl = true;
@@ -468,18 +518,23 @@ int main(int argc, char** argv) {
     hc.touch_tap_mode = touch_tap;
     hc.clean_exit_mode = clean_exit;
     hc.check_sandbox_mode = check_sandbox;
+    hc.wide_dialog_mode = wide_dialog;
+    hc.wide_width = wide_width;
 
     proc->touch_mode = touch_tap;
+    if (wide_width > 1024) atomic_store(&proc->wide_game_w, wide_width);
     proc->on_present = on_host_present;
     proc->want_readback = host_want_frame_readback;
     proc->cb_user = &hc;
 
-    fprintf(stderr, "[host] Booting Westward II from OEP (max_frames=%u mode=%s)...\n",
+    fprintf(stderr, "[host] Booting Westward II from OEP (max_frames=%u mode=%s wide_w=%d)...\n",
             max_frames,
             clean_exit ? "clean_exit" :
             check_sandbox ? "sandbox" :
+            wide_dialog ? "wide_dialog" :
             touch_tap ? "touch_tap" :
-            click_new ? "gameplay_click" : "boot_and_render");
+            click_new ? "gameplay_click" : "boot_and_render",
+            wide_width);
     uint64_t t0 = host_mono_us();
     int rc = ww_process_run(proc);
     uint64_t t1 = host_mono_us();
@@ -489,16 +544,19 @@ int main(int argc, char** argv) {
         ? ((double)(hc.t_last_frame_us - hc.t_first_frame_us) / 1000.0) / (double)(proc->frame_count - 1)
         : 0.0;
     fprintf(stderr, "[host] Exit rc=%d exited=%d frames=%llu nonblack=%llu crc=0x%08x total=%.1fms avg_frame=%.2fms (%.1f FPS) "
-                    "menu=%d ime=%d in_game=%d sandbox=%d exit_dlg=%d cur_hid=%d analog=%d err='%s'\n",
+                    "menu=%d ime=%d in_game=%d sandbox=%d exit_dlg=%d cur_hid=%d analog=%d wide_menu=%d wide_save=%d err='%s'\n",
             rc, (int)proc->exited, (unsigned long long)proc->frame_count, (unsigned long long)hc.nonblack_frames,
             hc.last_crc, total_ms, render_ms, render_ms > 0.01 ? (1000.0 / render_ms) : 0.0,
             (int)hc.saw_main_menu, (int)hc.saw_ime_visible, (int)hc.saw_in_game,
             (int)hc.saw_sandbox_gui, (int)hc.saw_exit_dialog, (int)hc.saw_cursor_hidden,
-            (int)hc.saw_analog_pan, proc->last_error);
+            (int)hc.saw_analog_pan, (int)hc.saw_wide_game_menu, (int)hc.saw_wide_save_dialog, proc->last_error);
 
     bool pass = (rc == 0 && proc->last_error[0] == '\0');
     if (clean_exit) {
         pass = pass && proc->exited && hc.saw_main_menu && hc.saw_exit_dialog && proc->frame_count < max_frames;
+    } else if (wide_dialog) {
+        pass = pass && hc.saw_main_menu && hc.saw_in_game && hc.saw_cursor_hidden && hc.saw_analog_pan &&
+               hc.saw_wide_game_menu && hc.saw_wide_save_dialog;
     } else if (touch_tap) {
         pass = pass && hc.saw_main_menu && hc.saw_in_game && hc.saw_cursor_hidden && hc.saw_analog_pan;
     } else if (check_sandbox) {

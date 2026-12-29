@@ -79,6 +79,7 @@ class WwTouchControlsOverlay(
     private var aspectFill = false
     private var gameAspectRatio = 4f / 3f
     private var placingBuilding = false
+    private var canRotateBuilding = false
     private var rightRailVertical = false
     private val cameraZone: NativeCompassZoneView
     private val rightGrid: LinearLayout
@@ -192,9 +193,10 @@ class WwTouchControlsOverlay(
         applyAlignedLayout(width, height)
     }
 
-    fun setPlacingBuilding(placing: Boolean) {
-        if (placingBuilding == placing) return
+    fun setPlacingBuilding(placing: Boolean, canRotate: Boolean = true) {
+        if (placingBuilding == placing && canRotateBuilding == canRotate) return
         placingBuilding = placing
+        canRotateBuilding = canRotate
         if (placing) {
             btnOrder.setContextualAction(
                 icon = IconKind.PLACE,
@@ -210,11 +212,13 @@ class WwTouchControlsOverlay(
                 inkColor = WwUiTokens.inkLight,
                 onTap = { onPlaceCancelTap() }
             )
-            btnRotate.setHighlighted(true)
+            btnRotate.setHighlighted(canRotate)
+            btnRotate.setDimmed(!canRotate)
         } else {
             btnOrder.clearContextualAction()
             btnShift.clearContextualAction()
             btnRotate.setHighlighted(false)
+            btnRotate.setDimmed(false)
         }
     }
 
@@ -390,8 +394,8 @@ class WwTouchControlsOverlay(
         cameraZone.layoutParams = zoneLp
         cameraZone.requestLayout()
 
-        btnHero.idleAlpha = btnIdleAlpha; btnHero.alpha = btnIdleAlpha
-        btnRotate.idleAlpha = btnIdleAlpha; btnRotate.alpha = btnIdleAlpha
+        btnHero.idleAlpha = btnIdleAlpha; btnHero.refreshAlpha()
+        btnRotate.idleAlpha = btnIdleAlpha; btnRotate.refreshAlpha()
         btnShift.idleAlpha = btnIdleAlpha; btnShift.refreshAlpha()
         btnOrder.idleAlpha = btnIdleAlpha; btnOrder.refreshAlpha()
 
@@ -950,6 +954,7 @@ class WwTouchControlsOverlay(
         var idleAlpha: Float = 0.96f
         private var pressed = false
         private var highlighted = false
+        private var dimmed = false
         private var downMs = 0L
 
         private val d = resources.displayMetrics.density
@@ -962,26 +967,47 @@ class WwTouchControlsOverlay(
             contentDescription = desc
         }
 
+        fun refreshAlpha() {
+            alpha = when {
+                dimmed -> 0.36f
+                highlighted || pressed -> 1.0f
+                else -> idleAlpha
+            }
+        }
+
         fun setHighlighted(on: Boolean) {
             if (highlighted == on) return
             highlighted = on
-            alpha = if (on || pressed) 1.0f else idleAlpha
+            refreshAlpha()
+            invalidate()
+        }
+
+        fun setDimmed(on: Boolean) {
+            if (dimmed == on) return
+            dimmed = on
+            isEnabled = !on
+            if (on && pressed) {
+                pressed = false
+                animatePressScale(false)
+            }
+            refreshAlpha()
             invalidate()
         }
 
         fun reset() {
             pressed = false
             animatePressScale(false)
-            alpha = if (highlighted) 1.0f else idleAlpha
+            refreshAlpha()
             invalidate()
         }
 
         override fun onTouchEvent(ev: MotionEvent): Boolean {
+            if (dimmed) return false
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     pressed = true
                     downMs = ev.eventTime
-                    alpha = 1.0f
+                    refreshAlpha()
                     animatePressScale(true)
                     invalidate()
                     return true
@@ -989,7 +1015,7 @@ class WwTouchControlsOverlay(
                 MotionEvent.ACTION_UP -> {
                     val dt = ev.eventTime - downMs
                     pressed = false
-                    alpha = if (highlighted) 1.0f else idleAlpha
+                    refreshAlpha()
                     animatePressScale(false)
                     if (dt < 300L) onQuickTap()
                     invalidate()

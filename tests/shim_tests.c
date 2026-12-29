@@ -182,11 +182,18 @@ static void test_hooks_gate(WWProcess* p) {
     memcpy(p->cpu.mem + name_play, "PlayGui", 8);
     memcpy(p->cpu.mem + name_dlg,  "GameMenuGui", 12);
 
-    // Protect 0x008f3000, 0x008ec000, 0x0088b000, and 0x00991000 for test globals
+    // Protect 0x008f3000, 0x008ec000, 0x0088b000, 0x00869000, and 0x00991000 for test globals
     ww_guest_protect_rw(p, 0x008f3000u, 0x1000u);
     ww_guest_protect_rw(p, 0x008ec000u, 0x1000u);
     ww_guest_protect_rw(p, 0x0088b000u, 0x1000u);
+    ww_guest_protect_rw(p, 0x00869000u, 0x1000u);
     ww_guest_protect_rw(p, 0x00991000u, 0x1000u);
+    mem_wr_f32(p->cpu.mem, 0x008694d8u, 800.0f);
+    mem_wr_f32(p->cpu.mem, 0x008694dcu, 600.0f);
+    mem_wr_f32(p->cpu.mem, 0x008694e0u, 1024.0f);
+    mem_wr_f32(p->cpu.mem, 0x008694e4u, 768.0f);
+    mem_wr_f32(p->cpu.mem, 0x008694d0u, 1.0f);
+    mem_wr_f32(p->cpu.mem, 0x008694d4u, 1.0f);
     mem_wr32(p->cpu.mem, 0x008f3a08u, canvas_va);
     mem_wr32(p->cpu.mem, canvas_va + 0x40u, list_va);
     mem_wr32(p->cpu.mem, list_va + 0u, root_va);
@@ -233,21 +240,59 @@ static void test_hooks_gate(WWProcess* p) {
     CHECK(mem_rd_f32(p->cpu.mem, 0x008ec3d8u) == 0.0f && mem_rd_f32(p->cpu.mem, 0x008ec3ecu) == 0.0f,
           "Releasing analog pad damps MoveManager floats to zero");
 
-    // Case 5: Building placement detection (0x0088ba38) + finger-lift center-park guard
+    // Case 5: Building placement detection (0x0088ba38), native BuildingRotate1..3 eligibility,
+    // and finger-lift center-park guard (gameplay vs placement vs modal dialogs)
+    uint32_t hud_va      = ww_heap_alloc(p, 0x140, true);
+    uint32_t rot_va      = ww_heap_alloc(p, 0x140, true);
+    uint32_t play_kids   = ww_heap_alloc(p, 16, true);
+    uint32_t hud_kids    = ww_heap_alloc(p, 16, true);
+    uint32_t name_rot1   = ww_heap_alloc(p, 32, true);
+    memcpy(p->cpu.mem + name_rot1, "BuildingRotate1", 16);
+    mem_wr32(p->cpu.mem, play_kids, hud_va);
+    mem_wr32(p->cpu.mem, root_va + 0x38u, 1u);
+    mem_wr32(p->cpu.mem, root_va + 0x40u, play_kids);
+    mem_wr32(p->cpu.mem, hud_kids, rot_va);
+    mem_wr32(p->cpu.mem, hud_va + 0x38u, 1u);
+    mem_wr32(p->cpu.mem, hud_va + 0x40u, hud_kids);
+    mem_wr32(p->cpu.mem, rot_va + 0x08u, name_rot1);
+    mem_wr8(p->cpu.mem, rot_va + 0x6cu, 1u);  // Visible = true
+    mem_wr8(p->cpu.mem, rot_va + 0x124u, 0u); // disabled = false (rotatable!)
+    mem_wr8(p->cpu.mem, rot_va + 0x125u, 0u); // locked = false
+
     p->touch_mode = true;
     p->hw_mouse_active = false;
     mem_wr32(p->cpu.mem, 0x0088ba38u, 0x12345678u);
     ww2_hooks_tick(p);
     CHECK((ww_get_ui_state(p) & WW_STATE_PLACING_BLDG) != 0u, "Attached building sets WW_STATE_PLACING_BLDG");
+    CHECK((ww_get_ui_state(p) & WW_STATE_CAN_ROTATE_BLDG) != 0u,
+          "Rotatable building (BuildingRotate1 enabled) sets WW_STATE_CAN_ROTATE_BLDG");
     ww_inject_mouse_move(p, 200, 300, false);
     CHECK(p->mouse_x == 200 && p->mouse_y == 300, "Finger lift preserves ghost coords during placement");
+
+    // Fixed-angle building: game script sets BuildingRotate1.disabled = 1 -> CAN_ROTATE_BLDG must clear!
+    mem_wr8(p->cpu.mem, rot_va + 0x124u, 1u);
+    ww2_hooks_tick(p);
+    CHECK((ww_get_ui_state(p) & WW_STATE_PLACING_BLDG) != 0u &&
+          (ww_get_ui_state(p) & WW_STATE_CAN_ROTATE_BLDG) == 0u,
+          "Fixed-angle building (BuildingRotate1 disabled) clears WW_STATE_CAN_ROTATE_BLDG");
 
     mem_wr32(p->cpu.mem, 0x0088ba38u, 0u);
     ww2_hooks_tick(p);
     CHECK((ww_get_ui_state(p) & WW_STATE_PLACING_BLDG) == 0u, "Cleared building clears WW_STATE_PLACING_BLDG");
+    CHECK((ww_get_ui_state(p) & WW_STATE_CAN_ROTATE_BLDG) == 0u, "Cleared building clears WW_STATE_CAN_ROTATE_BLDG");
     ww_inject_mouse_move(p, 0, 300, false);
     CHECK(p->mouse_x == p->screen_w / 2 && p->mouse_y == p->screen_h / 2,
-          "Finger lift parks idle touch cursor at center when not placing");
+          "Finger lift parks idle touch cursor at center during active gameplay");
+
+    // Modal dialog open (!in_gameplay_gui): finger lift must preserve dialog button hover/focus!
+    mem_wr32(p->cpu.mem, canvas_va + 0x38u, 2u);
+    mem_wr32(p->cpu.mem, modal_va + 0x08u, name_dlg);
+    ww2_hooks_tick(p);
+    ww_inject_mouse_move(p, 640, 290, false);
+    CHECK(p->mouse_x == 640 && p->mouse_y == 290,
+          "Finger lift in modal dialog preserves button coordinates (no center-park yank)");
+    mem_wr32(p->cpu.mem, canvas_va + 0x38u, 1u);
+    ww2_hooks_tick(p);
 
     // Case 6: GuiTextEditCtrl global rect parent-walk (+0x04) & UTF-16 StringBuffer (+0x4e8/+0x4f0)
     uint32_t panel_va = ww_heap_alloc(p, 0x100, true);
@@ -288,15 +333,19 @@ static void test_hooks_gate(WWProcess* p) {
     ww2_hooks_pre_render(p);
     CHECK(mem_rd32(p->cpu.mem, 0x00991834u) == 1366u && p->screen_w == 1366,
           "PlayGui widens windowSize.x to 1366 in-game");
+    CHECK(fabsf(mem_rd_f32(p->cpu.mem, 0x008694d0u) - (1366.0f / 1024.0f)) < 0.002f,
+          "PlayGui Wide 16:9 syncs gIconScaleX (0x008694d0) 1:1 with window width");
     float wide_fov = mem_rd_f32(p->cpu.mem, wide_play + 0x1dcu);
     CHECK(wide_fov > 57.0f && wide_fov < 59.0f, "PlayGui Hor+ mForceFOV widens 45 deg -> ~57.8 deg");
 
-    // Switch back to MainMenuGui -> must snap cleanly back to 1024x768!
+    // Switch back to MainMenuGui -> must snap cleanly back to 1024x768 & gIconScaleX=1.0!
     mem_wr32(p->cpu.mem, list_va + 0u, root_va);
     mem_wr32(p->cpu.mem, root_va + 0x08u, name_menu);
     ww2_hooks_pre_render(p);
     CHECK(mem_rd32(p->cpu.mem, 0x00991834u) == 1024u && p->screen_w == 1024,
           "MainMenuGui snaps windowSize.x cleanly back to 1024");
+    CHECK(fabsf(mem_rd_f32(p->cpu.mem, 0x008694d0u) - 1.0f) < 0.002f,
+          "MainMenuGui restores gIconScaleX back to 1.0");
 }
 
 int main(void) {

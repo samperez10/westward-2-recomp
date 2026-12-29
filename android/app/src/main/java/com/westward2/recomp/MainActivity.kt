@@ -60,8 +60,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         private const val STATE_IME_NUMERIC  = 1 shl 1
         private const val STATE_QUIT         = 1 shl 2
         private const val STATE_IN_GAME      = 1 shl 3
-        private const val STATE_FIRST_FRAME  = 1 shl 5
-        private const val STATE_PLACING_BLDG = 1 shl 6
+        private const val STATE_FIRST_FRAME     = 1 shl 5
+        private const val STATE_PLACING_BLDG    = 1 shl 6
+        private const val STATE_CAN_ROTATE_BLDG = 1 shl 7
 
         private const val PREFS_NAME = "westward2_prefs"
         private const val PREF_VIEW_MODE = "view_mode_v2"
@@ -109,6 +110,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var orderArmed = false
     private var orderHeld = false
     private var placingBuilding = false
+    private var canRotateBuilding = false
     private var placePreviewX = 0f
     private var placePreviewY = 0f
     private var imeFieldFocused = false
@@ -221,11 +223,15 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
 
             // Sync active 3D building placement mode (PlayGui attached ghost at 0x0088ba38)
+            // and native rotation eligibility (PlayGui BuildingRotate1/2/3 live disabled state)
             val nowPlacing = (st and STATE_PLACING_BLDG) != 0 && (st and STATE_IN_GAME) != 0
-            if (nowPlacing != placingBuilding) {
+            val nowCanRotate = nowPlacing && (st and STATE_CAN_ROTATE_BLDG) != 0
+            if (nowPlacing != placingBuilding || nowCanRotate != canRotateBuilding) {
+                val enteredPlacement = nowPlacing && !placingBuilding
                 placingBuilding = nowPlacing
-                touchControls.setPlacingBuilding(nowPlacing)
-                if (nowPlacing) {
+                canRotateBuilding = nowCanRotate
+                touchControls.setPlacingBuilding(nowPlacing, nowCanRotate)
+                if (enteredPlacement) {
                     // Nudge the newly picked building ghost to center of 3D playfield so it
                     // pops cleanly into view instead of sitting hidden under the bottom Build bar.
                     val cx = gameView.width * 0.5f
@@ -245,8 +251,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             val wantVis = if (showPad) View.VISIBLE else View.GONE
             if (touchControls.visibility != wantVis) {
                 if (wantVis != View.VISIBLE) {
-                    touchControls.setPlacingBuilding(false)
+                    touchControls.setPlacingBuilding(false, false)
                     placingBuilding = false
+                    canRotateBuilding = false
                     touchControls.resetAll()
                 }
                 touchControls.visibility = wantVis
