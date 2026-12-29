@@ -15,14 +15,11 @@ import android.widget.LinearLayout
 import android.widget.TextView
 
 /**
- * Streamlined, authentic Westward II wood-plank Quick Menu (7 Android-port-only controls):
- *   1. View: Classic 4:3 / Wide 16:9 / Full Wide (in-game Hor+ widescreen, menus stay 4:3)
- *   2. Perf Mode: OFF / ON (75% GPU render scale for older devices)
- *   3. Touch Pad: ON / OFF
- *   4. 2-Finger: Pan Map / 3D Orbit (default: Pan Map)
- *   5. Cam Speed: Slow / Normal / Fast
- *   6. FPS Counter: OFF / ON
- *   7. Controls & Help
+ * Authentic Westward II Quick Menu & Right-Edge Back/Menu Tab:
+ *  - Top-right `‹` tab (`menubtn.png` wood + iron bracket) toggles the `menupanel.png` leather
+ *    drawer with 7 Android-port-only controls skinned with `mainmenubutton.png` wooden planks.
+ *  - Matching `↩` Back/Menu tab cleanly below `‹` gives 1-tap ESC/Back on gesture-nav devices
+ *    where Android's system nav bar is hidden in immersive fullscreen.
  */
 class WwQuickMenuOverlay(
     context: Context,
@@ -38,7 +35,8 @@ class WwQuickMenuOverlay(
     private val onToggleTwoFingerOrbit: (Boolean) -> Unit,
     private val onCycleCamSpeed: (Int) -> Unit,
     private val onToggleFps: (Boolean) -> Unit,
-    private val onOpenHelp: () -> Unit
+    private val onOpenHelp: () -> Unit,
+    private val onBackTap: () -> Unit
 ) : FrameLayout(context) {
 
     private var viewMode = initialViewMode.coerceIn(0, 2)
@@ -52,6 +50,7 @@ class WwQuickMenuOverlay(
     private val handler = Handler(Looper.getMainLooper())
     private val density = resources.displayMetrics.density
     private lateinit var tabView: TextView
+    private lateinit var backTabView: TextView
     private lateinit var drawerView: LinearLayout
     private lateinit var btnViewMode: TextView
     private lateinit var btnPerfMode: TextView
@@ -61,7 +60,10 @@ class WwQuickMenuOverlay(
     private lateinit var btnFps: TextView
 
     private val fadeTabRunnable = Runnable {
-        if (!expanded) tabView.animate().alpha(0.38f).setDuration(350).start()
+        if (!expanded) {
+            tabView.animate().alpha(0.42f).setDuration(350).start()
+            backTabView.animate().alpha(0.42f).setDuration(350).start()
+        }
     }
 
     private fun dp(v: Int): Int =
@@ -86,52 +88,72 @@ class WwQuickMenuOverlay(
         isClickable = false
         isFocusable = false
 
+        // Top-right Quick Menu pull-tab (`menubtn.png` iron-bracket wood)
         tabView = TextView(context).apply {
             text = "‹"
             contentDescription = "Open Quick Menu"
-            setTextColor(Color.parseColor("#FFFFF3D4"))
+            setTextColor(WwUiTokens.inkDark)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
             typeface = WwHudArtCache.serifBold
-            setShadowLayer(2f * density, 0f, 1.2f * density, Color.parseColor("#DD140802"))
             gravity = Gravity.CENTER
-            background = WwHudArtCache.WoodPanelDrawable(
-                density = density,
-                cornerRadiusDp = 10f,
-                leftCornersOnly = true,
-                showRivets = false,
-                darkenAlpha = 48
-            )
+            background = WwHudArtCache.EdgeTabDrawable(density)
             setOnClickListener { toggleDrawer() }
         }
-        val tabLp = LayoutParams(dp(30), dp(54)).apply {
+        addView(tabView, LayoutParams(dp(30), dp(52)).apply {
             gravity = Gravity.END or Gravity.TOP
             topMargin = dp(10)
-        }
-        addView(tabView, tabLp)
+        })
 
+        // Matching 1-tap Back / Menu (ESC) tab right below `‹` for hidden-nav-bar phones
+        backTabView = TextView(context).apply {
+            text = "↩"
+            contentDescription = "Back or Menu"
+            setTextColor(WwUiTokens.inkDark)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            typeface = WwHudArtCache.serifBold
+            gravity = Gravity.CENTER
+            background = WwHudArtCache.EdgeTabDrawable(density)
+            setOnTouchListener { v, ev ->
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        handler.removeCallbacks(fadeTabRunnable)
+                        v.animate().cancel()
+                        v.alpha = 0.98f
+                        v.animatePressScale(true)
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        v.animatePressScale(false)
+                        scheduleFade()
+                    }
+                }
+                false
+            }
+            setOnClickListener { onBackTap() }
+        }
+        addView(backTabView, LayoutParams(dp(30), dp(44)).apply {
+            gravity = Gravity.END or Gravity.TOP
+            topMargin = dp(68)
+        })
+
+        // Authentic `menupanel.png` carved wooden frame with saddle-leather interior & square nails
         drawerView = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = WwHudArtCache.WoodPanelDrawable(
-                density = density,
-                cornerRadiusDp = 12f,
-                showRivets = true,
-                darkenAlpha = 88
-            )
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = WwHudArtCache.MenuPanelDrawable(density, capDp = 16f)
             elevation = dp(10).toFloat()
             setOnTouchListener { _, _ -> true }
         }
 
         val header = TextView(context).apply {
             text = "WESTWARD II"
-            setTextColor(Color.parseColor("#FFF4D58D"))
+            setTextColor(Color.parseColor("#FFFFE9B8"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = WwHudArtCache.serifBold
             letterSpacing = 0.14f
-            setShadowLayer(2f * density, 0f, 1.2f * density, Color.parseColor("#EE140802"))
+            setShadowLayer(2f * density, 0f, 1.2f * density, Color.parseColor("#DD1B0A03"))
             gravity = Gravity.CENTER
-            setPadding(0, dp(2), 0, dp(7))
+            setPadding(0, 0, 0, dp(7))
         }
         drawerView.addView(header)
 
@@ -178,12 +200,11 @@ class WwQuickMenuOverlay(
         drawerView.addView(btnFps)
         drawerView.addView(btnHelp)
 
-        val drawerLp = LayoutParams(dp(212), LayoutParams.WRAP_CONTENT).apply {
+        addView(drawerView, LayoutParams(dp(224), LayoutParams.WRAP_CONTENT).apply {
             gravity = Gravity.END or Gravity.TOP
             topMargin = dp(10)
             marginEnd = dp(36)
-        }
-        addView(drawerView, drawerLp)
+        })
 
         scheduleFade()
     }
@@ -191,18 +212,17 @@ class WwQuickMenuOverlay(
     private fun makeItem(label: String, onClick: () -> Unit): TextView {
         return TextView(context).apply {
             text = label
-            setTextColor(Color.parseColor("#FFFFF3D4"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(WwUiTokens.inkDark)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f)
             typeface = WwHudArtCache.serifBold
-            setShadowLayer(1.8f * density, 0f, 1.2f * density, Color.parseColor("#EE1A0B03"))
             gravity = Gravity.CENTER
-            setPadding(dp(10), dp(7), dp(10), dp(8))
-            background = WwHudArtCache.WoodenButtonDrawable(density, WwHudArtCache.PlaqueStyle.IDLE)
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            background = WwHudArtCache.PlankButtonDrawable(density)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                bottomMargin = dp(5)
+                bottomMargin = dp(4)
             }
             setOnTouchListener { v, ev ->
                 when (ev.actionMasked) {
@@ -244,7 +264,9 @@ class WwQuickMenuOverlay(
     private fun toggleDrawer() {
         handler.removeCallbacks(fadeTabRunnable)
         tabView.animate().cancel()
-        tabView.alpha = 0.96f
+        tabView.alpha = 0.98f
+        backTabView.animate().cancel()
+        backTabView.alpha = 0.98f
         if (expanded) {
             closeDrawer()
         } else {

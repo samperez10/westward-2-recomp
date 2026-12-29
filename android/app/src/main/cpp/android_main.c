@@ -288,6 +288,8 @@ typedef struct {
     PFN_eglWaitSyncKHR       pfnWaitSyncKHR;
     PFN_eglClientWaitSyncKHR pfnClientWaitSyncKHR;
     uint64_t last_load_swap_us;
+    bool was_loading_gui;
+    int post_load_settle_frames;
 
     // Ping-pong double-buffered on-GPU offscreen FBOs that Torque renders into via gl4es
     // (eliminates cross-context texture read/write flicker on dialogs with zero CPU stall!)
@@ -639,21 +641,42 @@ void ww2_android_gl_swap_buffers(WWProcess* p) {
     if (sc != 75) sc = 100;
     int fw = (gw * sc) / 100;
     int fh = (gh * sc) / 100;
-    if (g_app.fbo_w != fw || g_app.fbo_h != fh) {
-        create_or_resize_game_fbo(fw, fh);
-    }
 
-    // Fast-load VSync pacing: Torque's LoadingGui pumps ~2,500 local loopback datablock/object
-    // packets at ~1 per SwapBuffers tick. Present smoothly at 30 Hz (every 33ms) and skip
-    // intermediate VSync sleeps so boot & level loading finishes in ~2-4s instead of ~43s!
-    if (p && p->first_nonblack_presented &&
-        (strcmp(p->root_gui_name, "LoadingGui") == 0 ||
-         strcmp(p->root_gui_name, "GameLoadingGui") == 0)) {
-        uint64_t now_us = android_mono_us();
-        if (now_us - g_app.last_load_swap_us < 33333ull) {
+    // Fast-load VSync pacing + zero-flicker LoadingGui -> PlayGui transition settle:
+    //  1. During LoadingGui/GameLoadingGui, present smoothly at 30 Hz so boot/level loads
+    //     finish in ~2-4s instead of ~43s.
+    //  2. The instant LoadingGui finishes and Torque transitions into PlayGui, hold the
+    //     clean loading frame on the display for 2 transient init frames while PlayGui
+    //     settles its 3D scene, PlayHUD bounds, and Hor+ widescreen FBO — completely
+    //     eliminating the 1-frame flash / 4:3->Wide pop right after loading!
+    bool is_loading = (p && (strcmp(p->root_gui_name, "LoadingGui") == 0 ||
+                             strcmp(p->root_gui_name, "GameLoadingGui") == 0));
+    if (is_loading) {
+        g_app.was_loading_gui = true;
+        g_app.post_load_settle_frames = 2;
+        if (p->first_nonblack_presented) {
+            uint64_t now_us = android_mono_us();
+            if (now_us - g_app.last_load_swap_us < 33333ull) {
+                return;
+            }
+            g_app.last_load_swap_us = now_us;
+        }
+    } else if (g_app.was_loading_gui) {
+        if (g_app.post_load_settle_frames > 0) {
+            g_app.post_load_settle_frames--;
+            if (g_app.fbo_w != fw || g_app.fbo_h != fh) {
+                create_or_resize_game_fbo(fw, fh);
+            }
             return;
         }
-        g_app.last_load_swap_us = now_us;
+        g_app.was_loading_gui = false;
+    }
+
+    // Never reallocate game_fbo RIGHT BEFORE blitting game_tex[cur] (that would wipe the
+    // just-rendered frame and flash 1 blank/black frame!). Only initialize if unallocated;
+    // any resize is applied cleanly AFTER eglSwapBuffers for the NEXT frame.
+    if (g_app.game_fbo[0] == 0 || g_app.game_fbo[1] == 0) {
+        create_or_resize_game_fbo(fw, fh);
     }
 
     // Flush gl4es batched GL 1.x draw commands into g_app.game_fbo
@@ -776,7 +799,12 @@ void ww2_android_gl_swap_buffers(WWProcess* p) {
         g_app.pfnDestroySyncKHR(g_app.dpy, g_app.blit_done_sync[next]);
         g_app.blit_done_sync[next] = NULL;
     }
-    if (g_app.game_fbo[next]) g_es.BindFramebuffer(GL_FRAMEBUFFER, g_app.game_fbo[next]);
+    // Apply any deferred FBO resize cleanly AFTER present so the next frame renders at
+    // the updated resolution without ever wiping the frame we just displayed!
+    if (g_app.fbo_w != fw || g_app.fbo_h != fh) {
+        create_or_resize_game_fbo(fw, fh);
+    }
+    if (g_app.game_fbo[g_app.fbo_idx]) g_es.BindFramebuffer(GL_FRAMEBUFFER, g_app.game_fbo[g_app.fbo_idx]);
 }
 
 static void android_gl_teardown(void) {

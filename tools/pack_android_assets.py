@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import shutil
 import zipfile
 from pathlib import Path
@@ -10,16 +11,97 @@ from pathlib import Path
 SKIP_EXTS = {".exe", ".dll", ".pdb", ".log", ".bak", ".dmp", ".lnk", ".ico", ".url"}
 SKIP_NAMES = {"unins000.dat", "unins000.exe", "thumbs.db", "desktop.ini", "prefs.cs", "console.log"}
 
-# Authentic Westward II HUD textures extracted from retail assets.ww2 at APK build time
-# so Android touch controls, Quick Menu, and Floating IME bar share the exact game art
-# without committing any retail binaries to git.
-UI_SKIN_ENTRIES = {
+# Authentic Westward II hand-painted HUD textures extracted from retail assets.ww2 &
+# common.ww2 at APK build time so Android touch controls, Quick Menu, and Floating IME
+# bar use 100% genuine Sandlot Games artwork (zero retail files committed to git).
+ASSETS_SKIN_ENTRIES = {
     "client/ui/hud/buildingbutton.png": "buildingbutton.png",
     "client/ui/hud/buildingbtndown.png": "buildingbtndown.png",
     "client/ui/hud/buildbtnfocus.png": "buildbtnfocus.png",
     "client/ui/hud/buildpanel.jpg": "buildpanel.jpg",
-    "client/ui/hud/sandboxportraitframe.png": "sandboxportraitframe.png",
+    "client/ui/hud/menubtn.png": "menubtn.png",
+    "client/ui/hud/menubtndown.png": "menubtndown.png",
+    "client/ui/hud/menubtnfocus.png": "menubtnfocus.png",
+    "client/ui/hud/menupanel.png": "menupanel.png",
+    "client/ui/hud/mainmenubutton.png": "mainmenubutton.png",
+    "client/ui/hud/mainmenufocus.png": "mainmenufocus.png",
+    "client/ui/hud/leatherbackground.jpg": "leatherbackground.jpg",
+    "client/ui/icons/sheriffsoffice.png": "icon_hero.png",
+    "client/ui/buildingarrowup.png": "icon_rot_up.png",
+    "client/ui/buildingarrowfocus.png": "icon_rot_focus.png",
+    "client/ui/buildingarrowpressed.png": "icon_rot_down.png",
+    "client/ui/hud/nextunit.png": "icon_shift.png",
 }
+
+COMMON_SKIN_ENTRIES = {
+    "ui/cursor.png": "icon_order.png",
+}
+
+
+def _extract_cropped_hud_art(assets_zf: zipfile.ZipFile, by_lower: dict[str, str], skin_out: Path) -> int:
+    """Crop circular minimap_ring.png and hand-drawn Place/Cancel icons using Pillow."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return 0
+
+    created = 0
+
+    # 1. Crop circular barrel-wood & steel-studded ring from client/ui/hud/minimapframe.png
+    mm_key = by_lower.get("client/ui/hud/minimapframe.png")
+    if mm_key:
+        mm = Image.open(io.BytesIO(assets_zf.read(mm_key))).convert("RGBA")
+        w, h = mm.size
+        px = mm.load()
+        ys = [y for y in range(25, h - 15) if px[115, y][3] < 20]
+        xs = [x for x in range(15, min(235, w)) if px[x, 120][3] < 20]
+        if ys and xs:
+            cy = (min(ys) + max(ys)) / 2.0
+            cx = (min(xs) + max(xs)) / 2.0
+            top_y = min(y for y in range(0, int(cy)) if px[int(cx), y][3] > 20)
+            outer_r = cy - top_y
+            r_crop = int(outer_r + 2)
+            sz = r_crop * 2
+            ring = Image.new("RGBA", (sz, sz), (0, 0, 0, 0))
+            for dy in range(sz):
+                sy = int(round(cy - r_crop + dy))
+                if sy < 0 or sy >= h:
+                    continue
+                for dx in range(sz):
+                    sx = int(round(cx - r_crop + dx))
+                    if sx < 0 or sx >= w:
+                        continue
+                    dist = ((dx - r_crop) ** 2 + (dy - r_crop) ** 2) ** 0.5
+                    if dist <= outer_r + 0.5:
+                        r, g, b, a = px[sx, sy]
+                        if dist > outer_r - 1.0:
+                            fade = max(0.0, min(1.0, (outer_r + 0.5 - dist) / 1.5))
+                            a = int(a * fade)
+                        ring.putpixel((dx, dy), (r, g, b, a))
+            ring.save(skin_out / "minimap_ring.png")
+            created += 1
+
+    # 2. Crop right hand-drawn checkmark / X icon boxes from xpcheck.png & xpx.png
+    for src_lower, dst_name in (
+        ("client/ui/hud/xpcheck.png", "icon_place.png"),
+        ("client/ui/hud/xpx.png", "icon_cancel.png"),
+    ):
+        key = by_lower.get(src_lower)
+        if not key:
+            continue
+        im = Image.open(io.BytesIO(assets_zf.read(key))).convert("RGBA")
+        iw, ih = im.size
+        ipx = im.load()
+        gaps = [x for x in range(iw // 2, iw - 10) if all(ipx[x, y][3] < 20 for y in range(ih))]
+        if gaps:
+            sub = im.crop((max(gaps) + 1, 0, iw, ih))
+            bbox = sub.getbbox()
+            if bbox:
+                sub = sub.crop(bbox)
+            sub.save(skin_out / dst_name)
+            created += 1
+
+    return created
 
 
 def _record_dirs(dirs_seen: set[str], rel_dir: Path, index_lines: list[str]) -> None:
@@ -105,7 +187,7 @@ def pack_assets(game_dir: Path, gen_dir: Path, out_dir: Path, freelevels_dir: Pa
         if not any(p.name.lower() == req for p in assets_out.iterdir()):
             raise SystemExit(f"Missing required retail file in {game_dir}: {req}")
 
-    # Extract authentic HUD skin textures into ui_skin/ for fast native Android Canvas loading
+    # Extract authentic Sandlot Games HUD textures into ui_skin/ for fast Android Canvas loading
     skin_out = out_dir / "ui_skin"
     skin_out.mkdir(parents=True, exist_ok=True)
     skin_count = 0
@@ -113,7 +195,18 @@ def pack_assets(game_dir: Path, gen_dir: Path, out_dir: Path, freelevels_dir: Pa
     if assets_zip_path is not None:
         with zipfile.ZipFile(assets_zip_path, "r") as zf:
             by_lower = {name.lower(): name for name in zf.namelist()}
-            for wanted_lower, dst_name in UI_SKIN_ENTRIES.items():
+            for wanted_lower, dst_name in ASSETS_SKIN_ENTRIES.items():
+                actual = by_lower.get(wanted_lower)
+                if actual:
+                    (skin_out / dst_name).write_bytes(zf.read(actual))
+                    skin_count += 1
+            skin_count += _extract_cropped_hud_art(zf, by_lower, skin_out)
+
+    common_zip_path = next((p for p in assets_out.iterdir() if p.name.lower() == "common.ww2"), None)
+    if common_zip_path is not None:
+        with zipfile.ZipFile(common_zip_path, "r") as zf:
+            by_lower = {name.lower(): name for name in zf.namelist()}
+            for wanted_lower, dst_name in COMMON_SKIN_ENTRIES.items():
                 actual = by_lower.get(wanted_lower)
                 if actual:
                     (skin_out / dst_name).write_bytes(zf.read(actual))

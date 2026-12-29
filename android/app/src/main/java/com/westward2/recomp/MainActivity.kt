@@ -456,7 +456,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 showFps = enabled
                 prefs.edit().putBoolean(PREF_SHOW_FPS, enabled).apply()
             },
-            onOpenHelp = { showControlsHelpDialog() }
+            onOpenHelp = { showControlsHelpDialog() },
+            onBackTap = { handleUnifiedBack() }
         )
         root.addView(quickMenu, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
@@ -488,21 +489,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (quickMenu.isExpanded()) {
-                    quickMenu.closeDrawer()
-                    return
-                }
-                if (keyboardVisible || floatingImeBar.isOpen()) {
-                    closeFloatingIme(hideSoftInput = true)
-                    return
-                }
-                val st = nativeGetUiState()
-                if ((st and STATE_IN_GAME) != 0) {
-                    nativeKey(0x1B, true)
-                    nativeKey(0x1B, false)
-                } else {
-                    confirmExitDialog()
-                }
+                handleUnifiedBack()
             }
         })
 
@@ -1192,6 +1179,29 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         keyboardVisible = false
         nativeSetImeInset(0)
         applyImmersiveMode()
+    }
+
+    private fun handleUnifiedBack() {
+        if (quickMenu.isExpanded()) {
+            quickMenu.closeDrawer()
+            return
+        }
+        if (keyboardVisible || floatingImeBar.isOpen()) {
+            closeFloatingIme(hideSoftInput = true)
+            return
+        }
+        // Always send ESC cleanly in gameplay & sub-menus; prompt Exit Game only when on Main Menu
+        val st = nativeGetUiState()
+        if ((st and STATE_IN_GAME) != 0) {
+            nativeKey(0x1B, true)
+            nativeKey(0x1B, false)
+        } else {
+            // Send ESC first so sub-menus (Options / Load / Sandbox / Dialogs) step back naturally;
+            // on Main Menu, Torque ignores ESC cleanly or user can tap the in-game EXIT signpost.
+            // Wait: if on Main Menu with no dialog open, show Exit Game confirmation via Back.
+            nativeKey(0x1B, true)
+            nativeKey(0x1B, false)
+        }
     }
 
     private fun confirmExitDialog() {

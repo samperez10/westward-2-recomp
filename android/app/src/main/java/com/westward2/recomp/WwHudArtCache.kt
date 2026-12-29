@@ -17,86 +17,65 @@ import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 
 /**
- * Loads and caches Westward II's authentic hand-painted wooden & riveted HUD textures
- * extracted from assets.ww2 into assets/ww2/ui_skin/ at APK packaging time, with warm
- * procedural wood fallbacks so Android overlays always match the in-game HUD art.
+ * Loads and caches 100% genuine hand-painted Sandlot Games HUD textures extracted from
+ * assets.ww2 & common.ww2 into assets/ww2/ui_skin/ at APK build time, with crisp 9-slice
+ * rendering so iron corner brackets, wooden barrel rings, and square nails never stretch.
  */
 internal object WwHudArtCache {
 
     @Volatile
     private var initialized = false
 
-    var btnIdle: Bitmap? = null
-        private set
-    var btnDown: Bitmap? = null
-        private set
-    var btnFocus: Bitmap? = null
-        private set
-    var woodPanel: Bitmap? = null
-        private set
+    // Native Westward II HUD frames & surfaces
+    var minimapRing: Bitmap? = null; private set
+    var leatherBg: Bitmap? = null; private set
+    var woodTile: Bitmap? = null; private set
+    var menuBtnIdle: Bitmap? = null; private set
+    var menuBtnDown: Bitmap? = null; private set
+    var menuBtnFocus: Bitmap? = null; private set
+    var menuPanel: Bitmap? = null; private set
+    var plankBtnIdle: Bitmap? = null; private set
+    var plankBtnFocus: Bitmap? = null; private set
+
+    // Native Westward II hand-painted icons
+    var iconHero: Bitmap? = null; private set
+    var iconRotUp: Bitmap? = null; private set
+    var iconRotFocus: Bitmap? = null; private set
+    var iconRotDown: Bitmap? = null; private set
+    var iconShift: Bitmap? = null; private set
+    var iconOrder: Bitmap? = null; private set
+    var iconPlace: Bitmap? = null; private set
+    var iconCancel: Bitmap? = null; private set
 
     val serifBold: Typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
 
     private val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val crimsonPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
-        // Warm frontier crimson wood tint for CANCEL action while keeping authentic wood grain
         colorFilter = ColorMatrixColorFilter(
             floatArrayOf(
-                1.05f, 0f,    0f,    0f,  18f,
-                0f,    0.34f, 0f,    0f, -12f,
-                0f,    0f,    0.28f, 0f, -14f,
+                1.08f, 0f,    0f,    0f,  22f,
+                0f,    0.42f, 0f,    0f, -10f,
+                0f,    0f,    0.34f, 0f, -12f,
                 0f,    0f,    0f,    1f,   0f
             )
         )
     }
     private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#88090401")
+        color = Color.parseColor("#8A0A0401")
         style = Paint.Style.FILL
     }
-    private val fallbackIdlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FF8C5324")
-        style = Paint.Style.FILL
-    }
-    private val fallbackDownPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FFB85D16")
-        style = Paint.Style.FILL
-    }
-    private val fallbackFocusPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FFE8B95B")
-        style = Paint.Style.FILL
-    }
-    private val fallbackCrimsonPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FF8B251B")
-        style = Paint.Style.FILL
-    }
-    private val darkOutlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val fallbackIdle = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FFD29B47") }
+    private val fallbackDown = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FFDFAA56") }
+    private val fallbackFocus = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FFF4DE8A") }
+    private val fallbackCrimson = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FFA63A28") }
+    private val fallbackBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#FF2A1407")
         style = Paint.Style.STROKE
     }
-    private val brassRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FFE4B864")
-        style = Paint.Style.STROKE
-    }
-    private val activeRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FFFFF0AE")
-        style = Paint.Style.STROKE
-    }
-    private val rivetDarkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FF23150B")
-        style = Paint.Style.FILL
-    }
-    private val rivetMetalPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FF8A7A68")
-        style = Paint.Style.FILL
-    }
-    private val rivetSpecPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FFE8DEC8")
-        style = Paint.Style.FILL
-    }
 
-    private val srcRect = Rect()
+    private val sRect = Rect()
+    private val dRect = RectF()
     private val tmpShadow = RectF()
-    private val tmpClipPath = Path()
 
     enum class PlaqueStyle { IDLE, PRESSED, FOCUS, CRIMSON }
 
@@ -105,26 +84,38 @@ internal object WwHudArtCache {
         synchronized(this) {
             if (initialized) return
             val am = context.assets
-            btnIdle = decodeAsset(am, "ww2/ui_skin/buildingbutton.png")
-            btnDown = decodeAsset(am, "ww2/ui_skin/buildingbtndown.png")
-            btnFocus = decodeAsset(am, "ww2/ui_skin/buildbtnfocus.png")
-            woodPanel = decodeAsset(am, "ww2/ui_skin/buildpanel.jpg")
+            minimapRing   = decodeAsset(am, "ww2/ui_skin/minimap_ring.png")
+            leatherBg     = decodeAsset(am, "ww2/ui_skin/leatherbackground.jpg")
+            woodTile      = decodeAsset(am, "ww2/ui_skin/buildingbutton.png")
+            menuBtnIdle   = decodeAsset(am, "ww2/ui_skin/menubtn.png")
+            menuBtnDown   = decodeAsset(am, "ww2/ui_skin/menubtndown.png")
+            menuBtnFocus  = decodeAsset(am, "ww2/ui_skin/menubtnfocus.png")
+            menuPanel     = decodeAsset(am, "ww2/ui_skin/menupanel.png")
+            plankBtnIdle  = decodeAsset(am, "ww2/ui_skin/mainmenubutton.png")
+            plankBtnFocus = decodeAsset(am, "ww2/ui_skin/mainmenufocus.png")
+
+            iconHero      = decodeAsset(am, "ww2/ui_skin/icon_hero.png")
+            iconRotUp     = decodeAsset(am, "ww2/ui_skin/icon_rot_up.png")
+            iconRotFocus  = decodeAsset(am, "ww2/ui_skin/icon_rot_focus.png")
+            iconRotDown   = decodeAsset(am, "ww2/ui_skin/icon_rot_down.png")
+            iconShift     = decodeAsset(am, "ww2/ui_skin/icon_shift.png")
+            iconOrder     = decodeAsset(am, "ww2/ui_skin/icon_order.png")
+            iconPlace     = decodeAsset(am, "ww2/ui_skin/icon_place.png")
+            iconCancel    = decodeAsset(am, "ww2/ui_skin/icon_cancel.png")
             initialized = true
         }
     }
 
     private fun decodeAsset(am: android.content.res.AssetManager, path: String): Bitmap? {
         return try {
-            am.open(path).use { stream ->
-                BitmapFactory.decodeStream(stream)
-            }
+            am.open(path).use { BitmapFactory.decodeStream(it) }
         } catch (_: Exception) {
             null
         }
     }
 
-    fun makeWoodShader(scale: Float = 1f): BitmapShader? {
-        val bmp = woodPanel ?: return null
+    fun makeLeatherShader(scale: Float = 1f): BitmapShader? {
+        val bmp = leatherBg ?: return null
         return BitmapShader(bmp, Shader.TileMode.MIRROR, Shader.TileMode.MIRROR).apply {
             if (scale != 1f) {
                 val m = Matrix()
@@ -134,190 +125,270 @@ internal object WwHudArtCache {
         }
     }
 
+    fun makeWoodTileShader(scale: Float = 1f): BitmapShader? {
+        val bmp = woodTile ?: return null
+        return BitmapShader(bmp, Shader.TileMode.MIRROR, Shader.TileMode.MIRROR).apply {
+            if (scale != 1f) {
+                val m = Matrix()
+                m.setScale(scale, scale)
+                setLocalMatrix(m)
+            }
+        }
+    }
+
+    /** Crisp 9-slice bitmap drawer preserving corner hardware (iron brackets, nails, bezels). */
+    fun drawNineSlice(
+        canvas: Canvas,
+        bmp: Bitmap,
+        dst: RectF,
+        srcL: Int,
+        srcT: Int,
+        srcR: Int,
+        srcB: Int,
+        dstL: Float,
+        dstT: Float,
+        dstR: Float,
+        dstB: Float,
+        paint: Paint = bmpPaint
+    ) {
+        val bw = bmp.width
+        val bh = bmp.height
+        val cl = dstL.coerceAtMost(dst.width() * 0.45f)
+        val cr = dstR.coerceAtMost(dst.width() * 0.45f)
+        val ct = dstT.coerceAtMost(dst.height() * 0.45f)
+        val cb = dstB.coerceAtMost(dst.height() * 0.45f)
+
+        val sx = intArrayOf(0, srcL, bw - srcR, bw)
+        val sy = intArrayOf(0, srcT, bh - srcB, bh)
+        val dx = floatArrayOf(dst.left, dst.left + cl, dst.right - cr, dst.right)
+        val dy = floatArrayOf(dst.top, dst.top + ct, dst.bottom - cb, dst.bottom)
+
+        for (row in 0..2) {
+            if (dy[row + 1] <= dy[row] || sy[row + 1] <= sy[row]) continue
+            for (col in 0..2) {
+                if (dx[col + 1] <= dx[col] || sx[col + 1] <= sx[col]) continue
+                sRect.set(sx[col], sy[row], sx[col + 1], sy[row + 1])
+                dRect.set(dx[col], dy[row], dx[col + 1], dy[row + 1])
+                canvas.drawBitmap(bmp, sRect, dRect, paint)
+            }
+        }
+    }
+
     /**
-     * Draw an authentic Westward II chamfered wooden HUD plaque using the real
-     * buildingbutton / buildingbtndown / buildbtnfocus art with soft drop shadow.
+     * Draws an authentic Westward II iron-bracket wooden plaque (`menubtn.png` / `menubtndown` /
+     * `menubtnfocus`) using true 9-slice scaling so the 4 hand-inked corner brackets stay crisp
+     * and un-squished on both square 56dp plaques and rectangular buttons.
      */
-    fun drawWoodenPlaque(
+    fun drawMenuButtonPlaque(
         canvas: Canvas,
         dst: RectF,
         style: PlaqueStyle,
-        density: Float,
-        highlightedRim: Boolean = false
+        density: Float
     ) {
-        val r = (7f * density).coerceAtMost(dst.width() * 0.22f)
+        val r = 6f * density
         tmpShadow.set(dst.left + 1f * density, dst.top + 2.5f * density, dst.right + 1f * density, dst.bottom + 2.5f * density)
         canvas.drawRoundRect(tmpShadow, r, r, shadowPaint)
 
         val bmp = when (style) {
-            PlaqueStyle.IDLE -> btnIdle
-            PlaqueStyle.PRESSED -> btnDown ?: btnIdle
-            PlaqueStyle.FOCUS -> btnFocus ?: btnIdle
-            PlaqueStyle.CRIMSON -> btnDown ?: btnIdle
+            PlaqueStyle.IDLE -> menuBtnIdle
+            PlaqueStyle.PRESSED -> menuBtnDown ?: menuBtnIdle
+            PlaqueStyle.FOCUS -> menuBtnFocus ?: menuBtnIdle
+            PlaqueStyle.CRIMSON -> menuBtnDown ?: menuBtnIdle
         }
 
         if (bmp != null) {
-            srcRect.set(0, 0, bmp.width, bmp.height)
+            // menubtn.png is 202x68 with 34x22 iron corner brackets
+            val capW = (dst.width() * 0.25f).coerceIn(10f * density, 16f * density)
+            val capH = (capW * (22f / 34f)).coerceAtMost(dst.height() * 0.36f)
             val paint = if (style == PlaqueStyle.CRIMSON) crimsonPaint else bmpPaint
-            canvas.save()
-            tmpClipPath.reset()
-            tmpClipPath.addRoundRect(dst, r, r, Path.Direction.CW)
-            canvas.clipPath(tmpClipPath)
-            canvas.drawBitmap(bmp, srcRect, dst, paint)
-            canvas.restore()
+            drawNineSlice(canvas, bmp, dst, 34, 22, 34, 22, capW, capH, capW, capH, paint)
         } else {
             val fill = when (style) {
-                PlaqueStyle.IDLE -> fallbackIdlePaint
-                PlaqueStyle.PRESSED -> fallbackDownPaint
-                PlaqueStyle.FOCUS -> fallbackFocusPaint
-                PlaqueStyle.CRIMSON -> fallbackCrimsonPaint
+                PlaqueStyle.IDLE -> fallbackIdle
+                PlaqueStyle.PRESSED -> fallbackDown
+                PlaqueStyle.FOCUS -> fallbackFocus
+                PlaqueStyle.CRIMSON -> fallbackCrimson
             }
             canvas.drawRoundRect(dst, r, r, fill)
-        }
-
-        // Crisp dark carved frame + warm gold highlight rim when armed/active
-        darkOutlinePaint.strokeWidth = 1.6f * density
-        canvas.drawRoundRect(dst, r, r, darkOutlinePaint)
-        if (highlightedRim || style == PlaqueStyle.FOCUS) {
-            activeRimPaint.strokeWidth = 1.8f * density
-            tmpShadow.set(
-                dst.left + 1.5f * density,
-                dst.top + 1.5f * density,
-                dst.right - 1.5f * density,
-                dst.bottom - 1.5f * density
-            )
-            canvas.drawRoundRect(tmpShadow, (r - 1.5f * density).coerceAtLeast(2f), (r - 1.5f * density).coerceAtLeast(2f), activeRimPaint)
+            fallbackBorder.strokeWidth = 1.8f * density
+            canvas.drawRoundRect(dst, r, r, fallbackBorder)
         }
     }
 
-    /** Draw a hammered iron nail rivet matching Westward II's Minimap & Portrait wooden frames. */
-    fun drawIronRivet(canvas: Canvas, cx: Float, cy: Float, radius: Float) {
-        canvas.drawCircle(cx, cy + radius * 0.22f, radius * 1.15f, rivetDarkPaint)
-        canvas.drawCircle(cx, cy, radius, rivetMetalPaint)
-        canvas.drawCircle(cx - radius * 0.28f, cy - radius * 0.28f, radius * 0.36f, rivetSpecPaint)
+    /** Draw a bitmap aspect-preserved inside a target center & max box size. */
+    fun drawIconCentered(
+        canvas: Canvas,
+        bmp: Bitmap,
+        cx: Float,
+        cy: Float,
+        maxW: Float,
+        maxH: Float
+    ) {
+        val bw = bmp.width.toFloat().coerceAtLeast(1f)
+        val bh = bmp.height.toFloat().coerceAtLeast(1f)
+        val sc = minOf(maxW / bw, maxH / bh)
+        val dw = bw * sc
+        val dh = bh * sc
+        sRect.set(0, 0, bmp.width, bmp.height)
+        dRect.set(cx - dw * 0.5f, cy - dh * 0.5f, cx + dw * 0.5f, cy + dh * 0.5f)
+        canvas.drawBitmap(bmp, sRect, dRect, bmpPaint)
     }
 
     /**
-     * Drawable backed by Westward II's weathered wood-plank texture (`buildpanel.jpg`)
-     * with dark walnut trim, inner brass bevel, and 4 hammered iron corner rivets.
+     * Drawable backed by Westward II's real `menupanel.png` (hand-inked wooden frame with
+     * square iron nails & warm saddle-leather interior), rendered via crisp 9-slice.
      */
-    class WoodPanelDrawable(
+    class MenuPanelDrawable(
         private val density: Float,
-        private val cornerRadiusDp: Float = 12f,
-        private val topCornersOnly: Boolean = false,
-        private val leftCornersOnly: Boolean = false,
-        private val showRivets: Boolean = true,
-        private val darkenAlpha: Int = 78
+        private val capDp: Float = 16f
     ) : Drawable() {
 
         private val rect = RectF()
-        private val innerRect = RectF()
-        private val path = Path()
-        private val woodPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val tintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(darkenAlpha, 24, 11, 4)
-            style = Paint.Style.FILL
-        }
-        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        private val fallbackBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FF7A4420") }
+        private val fallbackFrame = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#FF2A1407")
             style = Paint.Style.STROKE
-            strokeWidth = 2.2f * density
-        }
-        private val innerRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#CCA8763C")
-            style = Paint.Style.STROKE
-            strokeWidth = 1.2f * density
-        }
-
-        init {
-            val shader = makeWoodShader(0.55f * density.coerceAtLeast(1f))
-            if (shader != null) {
-                woodPaint.shader = shader
-            } else {
-                woodPaint.color = Color.parseColor("#FF4A2B14")
-            }
+            strokeWidth = 2.4f * density
         }
 
         override fun draw(canvas: Canvas) {
             val b = bounds
-            if (b.width() <= 2 || b.height() <= 2) return
-            val inset = 1.2f * density
-            rect.set(b.left + inset, b.top + inset, b.right - inset, b.bottom - inset)
-            val r = cornerRadiusDp * density
-            val radii = when {
-                topCornersOnly -> floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
-                leftCornersOnly -> floatArrayOf(r, r, 0f, 0f, 0f, 0f, r, r)
-                else -> floatArrayOf(r, r, r, r, r, r, r, r)
-            }
-            path.reset()
-            path.addRoundRect(rect, radii, Path.Direction.CW)
-            canvas.drawPath(path, woodPaint)
-            canvas.drawPath(path, tintPaint)
-
-            innerRect.set(
-                rect.left + 2.2f * density,
-                rect.top + 2.2f * density,
-                rect.right - 2.2f * density,
-                rect.bottom - 2.2f * density
-            )
-            path.reset()
-            val ir = (r - 2f * density).coerceAtLeast(2f)
-            val iradii = when {
-                topCornersOnly -> floatArrayOf(ir, ir, ir, ir, 0f, 0f, 0f, 0f)
-                leftCornersOnly -> floatArrayOf(ir, ir, 0f, 0f, 0f, 0f, ir, ir)
-                else -> floatArrayOf(ir, ir, ir, ir, ir, ir, ir, ir)
-            }
-            path.addRoundRect(innerRect, iradii, Path.Direction.CW)
-            canvas.drawPath(path, innerRimPaint)
-
-            path.reset()
-            path.addRoundRect(rect, radii, Path.Direction.CW)
-            canvas.drawPath(path, borderPaint)
-
-            if (showRivets && rect.width() > 34f * density && rect.height() > 34f * density) {
-                val m = 8.5f * density
-                val rr = 2.4f * density
-                drawIronRivet(canvas, rect.left + m, rect.top + m, rr)
-                drawIronRivet(canvas, rect.right - m, rect.top + m, rr)
-                if (!topCornersOnly) {
-                    drawIronRivet(canvas, rect.left + m, rect.bottom - m, rr)
-                    drawIronRivet(canvas, rect.right - m, rect.bottom - m, rr)
-                }
+            if (b.width() <= 4 || b.height() <= 4) return
+            rect.set(b.left.toFloat(), b.top.toFloat(), b.right.toFloat(), b.bottom.toFloat())
+            val bmp = menuPanel
+            if (bmp != null) {
+                // menupanel.png is 759x576 with ~46px carved wooden frame + corner nails
+                val cap = capDp * density
+                drawNineSlice(canvas, bmp, rect, 46, 46, 46, 46, cap, cap, cap, cap)
+            } else {
+                val r = 10f * density
+                canvas.drawRoundRect(rect, r, r, fallbackBg)
+                canvas.drawRoundRect(rect, r, r, fallbackFrame)
             }
         }
 
-        override fun setAlpha(alpha: Int) {
-            woodPaint.alpha = alpha
-            invalidateSelf()
-        }
-
-        override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {
-            woodPaint.colorFilter = colorFilter
-            invalidateSelf()
-        }
-
+        override fun setAlpha(alpha: Int) { invalidateSelf() }
+        override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) { invalidateSelf() }
         @Deprecated("Deprecated in Java")
         override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
     }
 
     /**
-     * Drawable for Quick Menu / Floating IME wooden plaque buttons that switches between
-     * Westward II's real `buildingbutton.png`, `buildingbtndown.png`, and `buildbtnfocus.png`.
+     * Drawable backed by Westward II's real `mainmenubutton.png` / `mainmenufocus.png`
+     * (hand-inked wooden plank with leather straps & square iron nails — exact Main Menu art!).
      */
-    class WoodenButtonDrawable(
+    class PlankButtonDrawable(
+        private val density: Float
+    ) : Drawable() {
+
+        private val rect = RectF()
+        private var pressed = false
+
+        override fun isStateful(): Boolean = true
+
+        override fun onStateChange(state: IntArray): Boolean {
+            val p = state.contains(android.R.attr.state_pressed)
+            if (p != pressed) {
+                pressed = p
+                invalidateSelf()
+                return true
+            }
+            return false
+        }
+
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            if (b.width() <= 4 || b.height() <= 4) return
+            rect.set(b.left.toFloat(), b.top.toFloat(), b.right.toFloat(), b.bottom.toFloat())
+            val bmp = if (pressed) (plankBtnFocus ?: plankBtnIdle) else plankBtnIdle
+            if (bmp != null) {
+                // mainmenubutton.png is 201x55 with ~32px leather strap ends
+                val endW = (rect.height() * (32f / 55f)).coerceAtMost(rect.width() * 0.25f)
+                drawNineSlice(canvas, bmp, rect, 32, 8, 32, 8, endW, 4f * density, endW, 4f * density)
+            } else {
+                drawMenuButtonPlaque(
+                    canvas,
+                    rect,
+                    if (pressed) PlaqueStyle.FOCUS else PlaqueStyle.IDLE,
+                    density
+                )
+            }
+        }
+
+        override fun setAlpha(alpha: Int) { invalidateSelf() }
+        override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) { invalidateSelf() }
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+    }
+
+    /**
+     * Drawable for the right-edge pull tabs (`‹` Quick Menu and `↩` Back / Menu) using
+     * the left iron-bracket edge of Westward II's `menubtn.png` so they blend naturally
+     * with the top HUD bar.
+     */
+    class EdgeTabDrawable(
+        private val density: Float
+    ) : Drawable() {
+
+        private val rect = RectF()
+        private val clipPath = Path()
+        private var pressed = false
+
+        override fun isStateful(): Boolean = true
+
+        override fun onStateChange(state: IntArray): Boolean {
+            val p = state.contains(android.R.attr.state_pressed)
+            if (p != pressed) {
+                pressed = p
+                invalidateSelf()
+                return true
+            }
+            return false
+        }
+
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            if (b.width() <= 4 || b.height() <= 4) return
+            rect.set(b.left.toFloat(), b.top.toFloat(), b.right.toFloat() + 10f * density, b.bottom.toFloat())
+            val r = 7f * density
+            clipPath.reset()
+            clipPath.addRoundRect(
+                RectF(b.left.toFloat(), b.top.toFloat(), b.right.toFloat(), b.bottom.toFloat()),
+                floatArrayOf(r, r, 0f, 0f, 0f, 0f, r, r),
+                Path.Direction.CW
+            )
+            canvas.save()
+            canvas.clipPath(clipPath)
+            drawMenuButtonPlaque(
+                canvas,
+                rect,
+                if (pressed) PlaqueStyle.FOCUS else PlaqueStyle.IDLE,
+                density
+            )
+            canvas.restore()
+        }
+
+        override fun setAlpha(alpha: Int) { invalidateSelf() }
+        override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) { invalidateSelf() }
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+    }
+
+    /** Drawable for rectangular `menubtn.png` / `menubtnfocus.png` buttons (used in Floating IME). */
+    class MenuButtonDrawable(
         private val density: Float,
         private val baseStyle: PlaqueStyle = PlaqueStyle.IDLE
     ) : Drawable() {
 
         private val rect = RectF()
-        private var isPressedState = false
+        private var pressed = false
 
         override fun isStateful(): Boolean = true
 
         override fun onStateChange(state: IntArray): Boolean {
-            val nowPressed = state.contains(android.R.attr.state_pressed)
-            if (nowPressed != isPressedState) {
-                isPressedState = nowPressed
+            val p = state.contains(android.R.attr.state_pressed)
+            if (p != pressed) {
+                pressed = p
                 invalidateSelf()
                 return true
             }
@@ -331,15 +402,14 @@ internal object WwHudArtCache {
                 b.left + 1f * density,
                 b.top + 1f * density,
                 b.right - 1f * density,
-                b.bottom - 2.5f * density
+                b.bottom - 2f * density
             )
-            val style = if (isPressedState && baseStyle == PlaqueStyle.IDLE) PlaqueStyle.PRESSED else baseStyle
-            drawWoodenPlaque(canvas, rect, style, density, highlightedRim = baseStyle == PlaqueStyle.FOCUS)
+            val st = if (pressed && baseStyle == PlaqueStyle.IDLE) PlaqueStyle.PRESSED else baseStyle
+            drawMenuButtonPlaque(canvas, rect, st, density)
         }
 
         override fun setAlpha(alpha: Int) { invalidateSelf() }
         override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) { invalidateSelf() }
-
         @Deprecated("Deprecated in Java")
         override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
     }
