@@ -120,6 +120,12 @@ void ww2_hooks_apply_camera_pad(WWProcess* p) {
         if (g_cam_cur_y > -0.004f && g_cam_cur_y < 0.004f) g_cam_cur_y = 0.0f;
     }
 
+    // Preserve hardware WASD / Arrow keyboard panning if a physical keyboard is being used
+    bool kb_cam_active = ((p->key_state['W'] | p->key_state['S'] |
+                           p->key_state['A'] | p->key_state['D'] |
+                           p->key_state[0x25] | p->key_state[0x26] |
+                           p->key_state[0x27] | p->key_state[0x28]) & 0x80u) != 0u;
+
     if (p->in_gameplay_gui && (g_cam_cur_x != 0.0f || g_cam_cur_y != 0.0f)) {
         float fwd  = (g_cam_cur_y < 0.0f) ? -g_cam_cur_y : 0.0f;
         float back = (g_cam_cur_y > 0.0f) ?  g_cam_cur_y : 0.0f;
@@ -130,7 +136,8 @@ void ww2_hooks_apply_camera_pad(WWProcess* p) {
         mem_wr_f32(mem, WW2_VA_MV_LEFT,     left);
         mem_wr_f32(mem, WW2_VA_MV_RIGHT,    rgt);
         g_pad_was_active = true;
-    } else if (g_pad_was_active) {
+    } else if (g_pad_was_active || (p->in_gameplay_gui && p->touch_mode && !p->hw_mouse_active && !kb_cam_active)) {
+        // In pure touch mode, suppress runaway PC mouse edge-scrolling when the pad is centered
         mem_wr_f32(mem, WW2_VA_MV_FORWARD,  0.0f);
         mem_wr_f32(mem, WW2_VA_MV_BACKWARD, 0.0f);
         mem_wr_f32(mem, WW2_VA_MV_LEFT,     0.0f);

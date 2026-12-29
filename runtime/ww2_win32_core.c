@@ -317,6 +317,12 @@ static inline uint32_t pack_lparam_xy(int32_t x, int32_t y) {
 void ww_inject_mouse_move(WWProcess* p, int32_t gx, int32_t gy, bool touching) {
     int32_t sw = p->screen_w > 0 ? p->screen_w : WW_SCREEN_W;
     int32_t sh = p->screen_h > 0 ? p->screen_h : WW_SCREEN_H;
+    // On pure touch release, silently park the idle pointer at screen center so Torque's
+    // PC mouse edge-scroll (PlayGui::handleCameraMove) never stays latched at an edge!
+    if (!touching && p->touch_mode && !p->hw_mouse_active) {
+        gx = sw / 2;
+        gy = sh / 2;
+    }
     if (gx < 0) gx = 0;
     if (gx >= sw) gx = sw - 1;
     if (gy < 0) gy = 0;
