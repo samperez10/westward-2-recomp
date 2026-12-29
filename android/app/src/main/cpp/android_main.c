@@ -60,6 +60,7 @@ typedef struct {
     void     (*BindRenderbuffer)(GLenum, GLuint);
     void     (*RenderbufferStorage)(GLenum, GLenum, GLsizei, GLsizei);
     void     (*FramebufferRenderbuffer)(GLenum, GLenum, GLenum, GLuint);
+    GLenum   (*CheckFramebufferStatus)(GLenum);
     void     (*GenTextures)(GLsizei, GLuint*);
     void     (*DeleteTextures)(GLsizei, const GLuint*);
     void     (*BindTexture)(GLenum, GLuint);
@@ -114,6 +115,7 @@ static bool load_raw_gles2(void) {
     LOAD_ES(BindRenderbuffer);
     LOAD_ES(RenderbufferStorage);
     LOAD_ES(FramebufferRenderbuffer);
+    LOAD_ES(CheckFramebufferStatus);
     LOAD_ES(GenTextures);
     LOAD_ES(DeleteTextures);
     LOAD_ES(BindTexture);
@@ -169,22 +171,55 @@ static const char* kFragSrc =
     "}\n";
 
 #ifndef GL_VERTEX_SHADER
-#define GL_VERTEX_SHADER            0x8B31
-#define GL_FRAGMENT_SHADER          0x8B30
-#define GL_COMPILE_STATUS           0x8B81
-#define GL_FRAMEBUFFER              0x8D40
-#define GL_RENDERBUFFER             0x8D41
-#define GL_COLOR_ATTACHMENT0        0x8CE0
-#define GL_DEPTH_ATTACHMENT         0x8D00
-#define GL_DEPTH_COMPONENT16        0x81A5
-#define GL_DEPTH_COMPONENT24_OES    0x81A6
-#define GL_FRAMEBUFFER_BINDING      0x8CA6
-#define GL_CURRENT_PROGRAM          0x8B8D
-#define GL_ARRAY_BUFFER             0x8892
-#define GL_ARRAY_BUFFER_BINDING     0x8894
-#define GL_ELEMENT_ARRAY_BUFFER     0x8893
+#define GL_VERTEX_SHADER                0x8B31
+#endif
+#ifndef GL_FRAGMENT_SHADER
+#define GL_FRAGMENT_SHADER              0x8B30
+#endif
+#ifndef GL_COMPILE_STATUS
+#define GL_COMPILE_STATUS               0x8B81
+#endif
+#ifndef GL_FRAMEBUFFER
+#define GL_FRAMEBUFFER                  0x8D40
+#endif
+#ifndef GL_RENDERBUFFER
+#define GL_RENDERBUFFER                 0x8D41
+#endif
+#ifndef GL_COLOR_ATTACHMENT0
+#define GL_COLOR_ATTACHMENT0            0x8CE0
+#endif
+#ifndef GL_DEPTH_ATTACHMENT
+#define GL_DEPTH_ATTACHMENT             0x8D00
+#endif
+#ifndef GL_DEPTH_COMPONENT16
+#define GL_DEPTH_COMPONENT16            0x81A5
+#endif
+#ifndef GL_DEPTH_COMPONENT24_OES
+#define GL_DEPTH_COMPONENT24_OES        0x81A6
+#endif
+#ifndef GL_FRAMEBUFFER_COMPLETE
+#define GL_FRAMEBUFFER_COMPLETE         0x8CD5
+#endif
+#ifndef GL_FRAMEBUFFER_BINDING
+#define GL_FRAMEBUFFER_BINDING          0x8CA6
+#endif
+#ifndef GL_CURRENT_PROGRAM
+#define GL_CURRENT_PROGRAM              0x8B8D
+#endif
+#ifndef GL_ARRAY_BUFFER
+#define GL_ARRAY_BUFFER                 0x8892
+#endif
+#ifndef GL_ARRAY_BUFFER_BINDING
+#define GL_ARRAY_BUFFER_BINDING         0x8894
+#endif
+#ifndef GL_ELEMENT_ARRAY_BUFFER
+#define GL_ELEMENT_ARRAY_BUFFER         0x8893
+#endif
+#ifndef GL_ELEMENT_ARRAY_BUFFER_BINDING
 #define GL_ELEMENT_ARRAY_BUFFER_BINDING 0x8895
-#define GL_CLAMP_TO_EDGE            0x812F
+#endif
+#ifndef GL_CLAMP_TO_EDGE
+#define GL_CLAMP_TO_EDGE                0x812F
 #endif
 
 typedef struct {
@@ -370,6 +405,14 @@ static void create_or_resize_game_fbo(int w, int h) {
     g_es.BindFramebuffer(GL_FRAMEBUFFER, g_app.game_fbo);
     g_es.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_app.game_tex, 0);
     g_es.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, g_app.game_depth);
+    if (g_es.CheckFramebufferStatus &&
+        g_es.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        g_es.BindRenderbuffer(GL_RENDERBUFFER, g_app.game_depth);
+        g_es.RenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, w, h);
+        g_es.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, g_app.game_depth);
+        LOGI("FBO depth fallback to DEPTH_COMPONENT16 (status=0x%x)",
+             g_es.CheckFramebufferStatus(GL_FRAMEBUFFER));
+    }
     g_app.fbo_w = w;
     g_app.fbo_h = h;
     LOGI("Game GPU FBO ready: %dx%d (fbo=%u tex=%u)", w, h, g_app.game_fbo, g_app.game_tex);
@@ -878,7 +921,10 @@ Java_com_westward2_recomp_MainActivity_nativeSetHwMouse(JNIEnv* env, jobject thi
     (void)env; (void)thiz;
     bool a = (active != JNI_FALSE);
     atomic_store(&g_app.hw_mouse_active, a);
-    if (g_app.proc) ww_set_hw_mouse(g_app.proc, a);
+    if (g_app.proc) {
+        g_app.proc->hw_mouse_active = a;
+        if (a) g_app.proc->touch_mode = false;
+    }
 }
 
 JNIEXPORT void JNICALL
