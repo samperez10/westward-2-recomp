@@ -67,8 +67,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         private const val PREF_VIEW_MODE = "view_mode_v2"
         private const val PREF_PERF_MODE = "perf_mode"
         private const val PREF_TOUCH_PAD = "touch_pad_enabled"
+        private const val PREF_TWO_FINGER_ORBIT = "two_finger_orbit"
         private const val PREF_CAM_SPEED = "cam_speed_level"
-        private const val PREF_MUTED = "muted"
         private const val PREF_SHOW_FPS = "show_fps"
 
         private const val VIEW_CLASSIC_43 = 0 // Default: original 1024x768 everywhere
@@ -101,8 +101,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var viewMode = VIEW_CLASSIC_43
-    private var currentGameWidth = 1024
     private var touchPadEnabled = true
+    private var twoFingerOrbit = false
     private var showFps = false
     private var shiftArmed = false
     private var shiftHeld = false
@@ -123,15 +123,15 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var lastFrameAdvanceMs = 0L
 
     // Multi-touch 3D RTS gesture state machine for Westward II:
-    //   - Left-Thumb 360° Compass Pad -> Independent Torque MoveManager camera panning
+    //   - Left-Thumb Brass Compass    -> Independent Torque MoveManager camera panning
     //   - 1-finger tap/drag           -> Native Left-Mouse (select, command, lasso box-select)
     //                                    or hover-only preview while placing a building!
+    //   - 2-finger drag               -> Smooth Direct Map Pan (default) or 3D Camera Orbit (toggle)
     //   - 2-finger pinch in/out       -> Native WM_MOUSEWHEEL 3D camera zoom
-    //   - 2-finger drag               -> Native SPACE + mouse drag 3D camera free rotate
     //   - 2-finger quick tap          -> Native Right-Click (cancel/secondary order)
     private enum class GestureMode {
         IDLE, ONE_FINGER_LMB, ONE_FINGER_RMB, ONE_FINGER_PLACE_PREVIEW,
-        TWO_FINGER_PENDING, TWO_FINGER_ROTATE, TWO_FINGER_PINCH
+        TWO_FINGER_PENDING, TWO_FINGER_PAN, TWO_FINGER_ROTATE, TWO_FINGER_PINCH
     }
     private var gestureMode = GestureMode.IDLE
     private var primaryPtrId = MotionEvent.INVALID_POINTER_ID
@@ -140,8 +140,16 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var twoDownTime = 0L
     private var twoMidStartX = 0f
     private var twoMidStartY = 0f
+    private var twoLastPanX = 0f
+    private var twoLastPanY = 0f
+    private var twoLastPanMs = 0L
     private var twoStartDist = 0f
     private var twoLastPinchDist = 0f
+    private val stopTwoFingerPanRunnable = Runnable {
+        if (gestureMode == GestureMode.TWO_FINGER_PAN && !touchControls.isCameraPadActive()) {
+            nativeSetCameraPadVec(0, 0)
+        }
+    }
 
     private val uiPollRunnable = object : Runnable {
         override fun run() {
@@ -212,13 +220,6 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 }
             }
 
-            // Sync active gameplay resolution (1024 in menus <-> 1366/wide in PlayGui) for touch pad layout
-            val gw = nativeGetGameWidth().coerceIn(1024, 1600)
-            if (gw != currentGameWidth) {
-                currentGameWidth = gw
-                touchControls.updateLayoutForAspect(false, gw.toFloat() / 768f)
-            }
-
             // Sync active 3D building placement mode (PlayGui attached ghost at 0x0088ba38)
             val nowPlacing = (st and STATE_PLACING_BLDG) != 0 && (st and STATE_IN_GAME) != 0
             if (nowPlacing != placingBuilding) {
@@ -283,20 +284,23 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.setDecorFitsSystemWindows(window, false)
 
+        WwHudArtCache.init(this)
+
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val savedViewMode = prefs.getInt(PREF_VIEW_MODE, VIEW_CLASSIC_43).coerceIn(0, 2)
         val savedPerfMode = prefs.getBoolean(PREF_PERF_MODE, false)
         val savedTouchPad = prefs.getBoolean(PREF_TOUCH_PAD, true)
+        val savedTwoFingerOrbit = prefs.getBoolean(PREF_TWO_FINGER_ORBIT, false)
         val savedCamSpeed = prefs.getInt(PREF_CAM_SPEED, 1).coerceIn(0, 2)
-        val savedMuted = prefs.getBoolean(PREF_MUTED, false)
         showFps = prefs.getBoolean(PREF_SHOW_FPS, false)
         viewMode = savedViewMode
         touchPadEnabled = savedTouchPad
+        twoFingerOrbit = savedTwoFingerOrbit
         nativeSetAspectFill(false) // Never stretch! Widescreen uses true native Hor+ resolution.
         applyViewMode(savedViewMode)
         nativeSetRenderScale(if (savedPerfMode) 75 else 100)
         nativeSetCameraSpeed(CAM_SPEED_PCT[savedCamSpeed])
-        nativeSetMuted(savedMuted)
+        nativeSetMuted(false)
 
         val root = FrameLayout(this).apply {
             isMotionEventSplittingEnabled = true
@@ -421,8 +425,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             initialViewMode = savedViewMode,
             initialPerfMode = savedPerfMode,
             initialTouchPad = savedTouchPad,
+            initialTwoFingerOrbit = savedTwoFingerOrbit,
             initialCamSpeedLevel = savedCamSpeed,
-            initialMuted = savedMuted,
             initialShowFps = showFps,
             onCycleViewMode = { mode ->
                 val idx = mode.coerceIn(0, 2)
@@ -439,25 +443,20 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 if (!enabled) touchControls.resetAll()
                 prefs.edit().putBoolean(PREF_TOUCH_PAD, enabled).apply()
             },
+            onToggleTwoFingerOrbit = { orbit ->
+                twoFingerOrbit = orbit
+                prefs.edit().putBoolean(PREF_TWO_FINGER_ORBIT, orbit).apply()
+            },
             onCycleCamSpeed = { level ->
                 val idx = level.coerceIn(0, 2)
                 prefs.edit().putInt(PREF_CAM_SPEED, idx).apply()
                 nativeSetCameraSpeed(CAM_SPEED_PCT[idx])
             },
-            onToggleMute = { muted ->
-                prefs.edit().putBoolean(PREF_MUTED, muted).apply()
-                nativeSetMuted(muted)
-            },
             onToggleFps = { enabled ->
                 showFps = enabled
                 prefs.edit().putBoolean(PREF_SHOW_FPS, enabled).apply()
             },
-            onOpenHelp = { showControlsHelpDialog() },
-            onSendEscape = {
-                nativeKey(0x1B, true)
-                nativeKey(0x1B, false)
-            },
-            onRequestExit = { confirmExitDialog() }
+            onOpenHelp = { showControlsHelpDialog() }
         )
         root.addView(quickMenu, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
@@ -866,7 +865,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val vw = gameView.width.toFloat()
         val vh = gameView.height.toFloat()
         if (vw <= 0f || vh <= 0f) return false
-        val gameAspect = currentGameWidth.toFloat() / 768f
+        val effW = computeWideTargetWidth(viewMode).coerceAtLeast(1024)
+        val gameAspect = effW.toFloat() / 768f
         val gameW = minOf(vw, vh * gameAspect)
         val margin = (vw - gameW) * 0.5f
         return margin > 8f && (x < margin || x > vw - margin)
@@ -982,11 +982,43 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                 gestureMode = GestureMode.TWO_FINGER_PINCH
                                 twoLastPinchDist = twoStartDist
                             } else if (moveDelta > TWO_FINGER_SLOP_PX) {
-                                // 2-finger drag -> Westward II 3D free camera orbit (SPACE + mouse drag)
-                                gestureMode = GestureMode.TWO_FINGER_ROTATE
-                                nativeKey(0x20, true) // VK_SPACE
-                                nativeMouseMove(mx, my, true)
+                                if (twoFingerOrbit) {
+                                    // Optional 3D free camera orbit (SPACE + mouse drag)
+                                    gestureMode = GestureMode.TWO_FINGER_ROTATE
+                                    nativeKey(0x20, true) // VK_SPACE
+                                    nativeMouseMove(mx, my, true)
+                                } else {
+                                    // Default mobile RTS QoL: smooth direct 2-finger map pan!
+                                    gestureMode = GestureMode.TWO_FINGER_PAN
+                                    twoLastPanX = mx
+                                    twoLastPanY = my
+                                    twoLastPanMs = SystemClock.uptimeMillis()
+                                }
                             }
+                            lastX = mx
+                            lastY = my
+                        }
+                    }
+                    GestureMode.TWO_FINGER_PAN -> {
+                        if (ev.pointerCount >= 2) {
+                            val mx = (ev.getX(0) + ev.getX(1)) * 0.5f
+                            val my = (ev.getY(0) + ev.getY(1)) * 0.5f
+                            val now = SystemClock.uptimeMillis()
+                            val dtMs = (now - twoLastPanMs).coerceIn(8L, 80L)
+                            val ddx = mx - twoLastPanX
+                            val ddy = my - twoLastPanY
+                            twoLastPanX = mx
+                            twoLastPanY = my
+                            twoLastPanMs = now
+                            // Natural map-grab panning: drag fingers right -> pull map right (camera pans left)
+                            val norm = (minOf(gameView.width, gameView.height).toFloat().coerceAtLeast(360f)) * 0.0014f
+                            val vx = (ddx / dtMs.toFloat()) / norm
+                            val vy = (ddy / dtMs.toFloat()) / norm
+                            val panDx = (-vx * 420f).toInt().coerceIn(-1000, 1000)
+                            val panDy = (-vy * 420f).toInt().coerceIn(-1000, 1000)
+                            nativeSetCameraPadVec(panDx, panDy)
+                            mainHandler.removeCallbacks(stopTwoFingerPanRunnable)
+                            mainHandler.postDelayed(stopTwoFingerPanRunnable, 75L)
                             lastX = mx
                             lastY = my
                         }
@@ -1027,6 +1059,11 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         nativeMouseButton(BTN_RIGHT, true, twoMidStartX, twoMidStartY, false)
                         nativeMouseButton(BTN_RIGHT, false, twoMidStartX, twoMidStartY, false)
                     }
+                    gestureMode = GestureMode.IDLE
+                    nativeMouseMove(lastX, lastY, false)
+                } else if (gestureMode == GestureMode.TWO_FINGER_PAN && ev.pointerCount <= 2) {
+                    mainHandler.removeCallbacks(stopTwoFingerPanRunnable)
+                    if (!touchControls.isCameraPadActive()) nativeSetCameraPadVec(0, 0)
                     gestureMode = GestureMode.IDLE
                     nativeMouseMove(lastX, lastY, false)
                 } else if (gestureMode == GestureMode.TWO_FINGER_ROTATE && ev.pointerCount <= 2) {
@@ -1078,9 +1115,13 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun releaseAllGestures() {
+        mainHandler.removeCallbacks(stopTwoFingerPanRunnable)
         when (gestureMode) {
             GestureMode.ONE_FINGER_LMB -> nativeMouseButton(BTN_LEFT, false, lastX, lastY, shiftArmed || shiftHeld)
             GestureMode.ONE_FINGER_RMB -> nativeMouseButton(BTN_RIGHT, false, lastX, lastY, shiftArmed || shiftHeld)
+            GestureMode.TWO_FINGER_PAN -> {
+                if (!touchControls.isCameraPadActive()) nativeSetCameraPadVec(0, 0)
+            }
             GestureMode.TWO_FINGER_ROTATE -> nativeKey(0x20, false)
             else -> {}
         }
@@ -1250,12 +1291,12 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 TOUCH & 3D CAMERA CONTROLS
                 • 1-Finger Tap: Select Hero, Settler, Building, or HUD button
                 • 1-Finger Drag: Drag settler dotted line to destination, or lasso-select multiple settlers
-                • Bottom-Left Compass Pad: Smooth 360° analog camera pan (works simultaneously while dragging a settler's dotted line!)
+                • 2-Finger Drag: Smooth direct map pan (switch to 3D Camera Orbit anytime in Quick Menu)
                 • 2-Finger Pinch: Zoom 3D camera in / out
-                • 2-Finger Drag: Free 3D camera orbit / rotate
                 • 2-Finger Quick Tap: Instant Right-Click (order / cancel)
+                • Left Compass Pad: 360° analog pan (docked in Classic 4:3; floating on-demand along the left edge in Wide modes so you can pan while dragging a settler's dotted line!)
 
-                ACTION BUTTONS (IN-GAME)
+                ACTION PLAQUES (IN-GAME)
                 • ORDER (Flag): Tap once to arm gold -> tap any spot, building, or bandit to order selected unit(s) there (or hold for rapid orders)
                 • SHIFT (Multi-Select): Tap to arm or hold to add/remove units from selection
                 • ROT (Rotate Arrow): Rotate 3D building before placing (R)
@@ -1263,10 +1304,10 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
                 BUILDING PLACEMENT (2-STEP SAFE TOUCH)
                 • Select a building -> drag with 1 finger to position the ghost blueprint (zero accidental placement!)
-                • Tap ROT to rotate rotatable structures, then tap gold PLACE (✓) to deploy or red CANCEL (✕) to cancel.
+                • Tap ROT to rotate rotatable structures, then tap gold PLACE (✓) to deploy or crimson CANCEL (✕) to cancel.
 
                 QUICK MENU (RIGHT EDGE TAB ‹)
-                • Switch View (Wide 16:9 / Full Wide / Classic 4:3 — menus always stay unstretched 4:3!), adjust Cam Speed (Slow / Normal / Fast), toggle Touch Pad, Audio, FPS counter, or ESC.
+                • Switch View (Classic 4:3 / Wide 16:9 / Full Wide — menus stay unstretched 4:3), Perf Mode (75% GPU scale), Touch Pad, 2-Finger Pan/Orbit, Cam Speed, and FPS counter.
 
                 EXTERNAL MOUSE & KEYBOARD
                 • Full USB/Bluetooth mouse (left/right click, wheel zoom) and keyboard (WASD/Arrows, Space+Drag rotate, R rotate building, B build menu, F1-F6 hotkeys) supported automatically.

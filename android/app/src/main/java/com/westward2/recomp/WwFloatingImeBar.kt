@@ -52,34 +52,34 @@ class WwFloatingImeBar(
         isClickable = false
         isFocusable = false
 
+        val density = resources.displayMetrics.density
         barRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dpInt(10f), dpInt(8f), dpInt(10f), dpInt(8f))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F4241409"))
-                setStroke(dpInt(1.5f), WwUiTokens.borderStructure)
-                cornerRadii = floatArrayOf(
-                    dp(14f), dp(14f), dp(14f), dp(14f),
-                    0f, 0f, 0f, 0f
-                )
-            }
+            setPadding(dpInt(12f), dpInt(8f), dpInt(12f), dpInt(8f))
+            background = WwHudArtCache.WoodPanelDrawable(
+                density = density,
+                cornerRadiusDp = 12f,
+                topCornersOnly = true,
+                showRivets = true,
+                darkenAlpha = 76
+            )
             elevation = dp(10f)
             setOnTouchListener { _, _ -> true }
         }
 
         editText = EditText(context).apply {
-            setTextColor(WwUiTokens.inkPrimary)
-            setHintTextColor(WwUiTokens.inkMuted)
+            setTextColor(Color.parseColor("#FFFFF4DA"))
+            setHintTextColor(Color.parseColor("#B0E4CCA2"))
             hint = "Type here..."
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
-            typeface = Typeface.DEFAULT_BOLD
+            typeface = WwHudArtCache.serifBold
             isSingleLine = true
             setPadding(dpInt(12f), dpInt(8f), dpInt(12f), dpInt(8f))
             background = GradientDrawable().apply {
-                setColor(WwUiTokens.surfaceElevated)
-                setStroke(dpInt(1.2f), Color.parseColor("#B8C89B54"))
-                cornerRadius = dp(9f)
+                setColor(Color.parseColor("#EA241308"))
+                setStroke(dpInt(1.4f), Color.parseColor("#CCA8763C"))
+                cornerRadius = dp(7f)
             }
             imeOptions = EditorInfo.IME_ACTION_DONE or
                 EditorInfo.IME_FLAG_NO_EXTRACT_UI or
@@ -125,16 +125,12 @@ class WwFloatingImeBar(
         btnDone = TextView(context).apply {
             text = "Done"
             contentDescription = "Confirm text entry"
-            setTextColor(WwUiTokens.inkArmed)
+            setTextColor(Color.parseColor("#FF2A1405"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            typeface = Typeface.DEFAULT_BOLD
+            typeface = WwHudArtCache.serifBold
             gravity = Gravity.CENTER
-            setPadding(dpInt(16f), dpInt(9f), dpInt(16f), dpInt(9f))
-            background = GradientDrawable().apply {
-                setColor(WwUiTokens.accentFill)
-                setStroke(dpInt(1.2f), WwUiTokens.accentBorder)
-                cornerRadius = dp(9f)
-            }
+            setPadding(dpInt(16f), dpInt(9f), dpInt(16f), dpInt(10f))
+            background = WwHudArtCache.WoodenButtonDrawable(density, WwHudArtCache.PlaqueStyle.FOCUS)
             setOnTouchListener { v, ev ->
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> v.animatePressScale(true)
@@ -148,16 +144,13 @@ class WwFloatingImeBar(
         btnHide = TextView(context).apply {
             text = "✕"
             contentDescription = "Hide keyboard"
-            setTextColor(WwUiTokens.inkPrimary)
+            setTextColor(Color.parseColor("#FFFFF3D4"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            typeface = Typeface.DEFAULT_BOLD
+            typeface = WwHudArtCache.serifBold
+            setShadowLayer(1.6f * density, 0f, 1.2f * density, Color.parseColor("#DD140802"))
             gravity = Gravity.CENTER
-            setPadding(dpInt(11f), dpInt(8f), dpInt(11f), dpInt(8f))
-            background = GradientDrawable().apply {
-                setColor(WwUiTokens.surfaceElevated)
-                setStroke(dpInt(1f), WwUiTokens.borderStructure)
-                cornerRadius = dp(9f)
-            }
+            setPadding(dpInt(12f), dpInt(8f), dpInt(12f), dpInt(9f))
+            background = WwHudArtCache.WoodenButtonDrawable(density, WwHudArtCache.PlaqueStyle.IDLE)
             setOnTouchListener { v, ev ->
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> v.animatePressScale(true)

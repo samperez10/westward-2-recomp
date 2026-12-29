@@ -4,10 +4,22 @@ from __future__ import annotations
 
 import argparse
 import shutil
+import zipfile
 from pathlib import Path
 
 SKIP_EXTS = {".exe", ".dll", ".pdb", ".log", ".bak", ".dmp", ".lnk", ".ico", ".url"}
 SKIP_NAMES = {"unins000.dat", "unins000.exe", "thumbs.db", "desktop.ini", "prefs.cs", "console.log"}
+
+# Authentic Westward II HUD textures extracted from retail assets.ww2 at APK build time
+# so Android touch controls, Quick Menu, and Floating IME bar share the exact game art
+# without committing any retail binaries to git.
+UI_SKIN_ENTRIES = {
+    "client/ui/hud/buildingbutton.png": "buildingbutton.png",
+    "client/ui/hud/buildingbtndown.png": "buildingbtndown.png",
+    "client/ui/hud/buildbtnfocus.png": "buildbtnfocus.png",
+    "client/ui/hud/buildpanel.jpg": "buildpanel.jpg",
+    "client/ui/hud/sandboxportraitframe.png": "sandboxportraitframe.png",
+}
 
 
 def _record_dirs(dirs_seen: set[str], rel_dir: Path, index_lines: list[str]) -> None:
@@ -93,10 +105,25 @@ def pack_assets(game_dir: Path, gen_dir: Path, out_dir: Path, freelevels_dir: Pa
         if not any(p.name.lower() == req for p in assets_out.iterdir()):
             raise SystemExit(f"Missing required retail file in {game_dir}: {req}")
 
+    # Extract authentic HUD skin textures into ui_skin/ for fast native Android Canvas loading
+    skin_out = out_dir / "ui_skin"
+    skin_out.mkdir(parents=True, exist_ok=True)
+    skin_count = 0
+    assets_zip_path = next((p for p in assets_out.iterdir() if p.name.lower() == "assets.ww2"), None)
+    if assets_zip_path is not None:
+        with zipfile.ZipFile(assets_zip_path, "r") as zf:
+            by_lower = {name.lower(): name for name in zf.namelist()}
+            for wanted_lower, dst_name in UI_SKIN_ENTRIES.items():
+                actual = by_lower.get(wanted_lower)
+                if actual:
+                    (skin_out / dst_name).write_bytes(zf.read(actual))
+                    skin_count += 1
+
     (out_dir / "dir_index.txt").write_text("\n".join(index_lines) + "\n", encoding="utf-8")
     print(
-        f"[pack_android_assets] Packed {copied_files} files ({copied_bytes:,}B, incl. {free_count} freelevel files) + "
-        f"image.bin ({img_src.stat().st_size:,}B) + dir_index.txt ({len(index_lines)} entries) -> {out_dir}"
+        f"[pack_android_assets] Packed {copied_files} files ({copied_bytes:,}B, incl. {free_count} freelevel files, "
+        f"{skin_count} ui_skin textures) + image.bin ({img_src.stat().st_size:,}B) + "
+        f"dir_index.txt ({len(index_lines)} entries) -> {out_dir}"
     )
 
 

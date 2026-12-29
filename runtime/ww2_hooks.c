@@ -249,10 +249,10 @@ static void ww2_hooks_sync_widescreen(WWProcess* p, uint32_t canvas_va) {
             if (cur_win_w != desired_w) {
                 mem_wr32(mem, WW2_VA_WINDOW_W, (uint32_t)desired_w);
                 mem_wr32(mem, WW2_VA_WINDOW_H, (uint32_t)cur_win_h);
-                p->screen_w = desired_w;
-                p->screen_h = cur_win_h;
                 g_wide_applied_w = desired_w;
             }
+            p->screen_w = desired_w;
+            p->screen_h = cur_win_h;
             double ratio = ((double)desired_w / (double)cur_win_h) / (4.0 / 3.0);
             double wide_rad = 2.0 * atan(tan((double)base_rad * 0.5) * ratio);
             float wide_deg = (float)(wide_rad * (180.0 / 3.14159265358979323846));

@@ -472,21 +472,31 @@ GL_FN(w_glViewport) {
     GLint x = I(0), y = I(1);
     GLsizei w = Z(2), h = Z(3);
     if (x == 0 && y == 0 && w >= 640 && h >= 480 && w <= 2048 && h <= 2048) {
-        p->screen_w = w;
-        p->screen_h = h;
+        /* Guard against mid-frame sub-viewports (e.g. 1024x768 GUI/minimap passes inside
+         * a 1366x768 or 1600x768 wide frame) overwriting p->screen_w or thrashing game_fbo!
+         * Platform::windowSize (0x00991834) is the authoritative frame dimension synced once
+         * per frame in ww2_hooks_pre_render(). */
+        int32_t auth_w = (p && p->cpu.mem) ? (int32_t)mem_rd32(p->cpu.mem, 0x00991834u) : 0;
+        int32_t auth_h = (p && p->cpu.mem) ? (int32_t)mem_rd32(p->cpu.mem, 0x00991838u) : 0;
+        int target_w = (auth_w >= 640 && auth_w <= 2048) ? (int)auth_w : (int)w;
+        int target_h = (auth_h >= 480 && auth_h <= 2048) ? (int)auth_h : (int)h;
+        if ((int)w >= target_w && (int)h >= target_h) {
+            p->screen_w = target_w;
+            p->screen_h = target_h;
 #ifndef WW_ANDROID_APP
-        if (w != g_gl_w || h != g_gl_h) gl_resize_fbo(w, h);
+            if (target_w != g_gl_w || target_h != g_gl_h) gl_resize_fbo(target_w, target_h);
 #else
-        int sc = atomic_load(&p->render_scale_pct);
-        if (sc != 75) sc = 100;
-        int fw = (w * sc) / 100;
-        int fh = (h * sc) / 100;
-        if (fw != g_gl_w || fh != g_gl_h) {
-            g_gl_w = fw;
-            g_gl_h = fh;
-            ww2_android_gl_ensure_fbo(fw, fh);
-        }
+            int sc = atomic_load(&p->render_scale_pct);
+            if (sc != 75) sc = 100;
+            int fw = (target_w * sc) / 100;
+            int fh = (target_h * sc) / 100;
+            if (fw != g_gl_w || fh != g_gl_h) {
+                g_gl_w = fw;
+                g_gl_h = fh;
+                ww2_android_gl_ensure_fbo(fw, fh);
+            }
 #endif
+        }
     }
 #ifdef WW_ANDROID_APP
     {
