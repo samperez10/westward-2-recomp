@@ -127,9 +127,13 @@ def emit(lifter, insn):
         return f"simd_unpack({_addr(lifter, dst)}, {_addr(lifter, ops[1])}, {w}, {lane}, {high});"
 
     if mnemonic in _SHIFTS:
-        imm = ops[1].imm
+        src = ops[1]
         w = _width(dst, dst)
-        return f"{_SHIFTS[mnemonic]}({_addr(lifter, dst)}, {imm}, {w});"
+        if src.type == x86.X86_OP_IMM:
+            cnt = str(src.imm)
+        else:
+            cnt = f"simd_shift_count({_addr(lifter, src)})"
+        return f"{_SHIFTS[mnemonic]}({_addr(lifter, dst)}, {cnt}, {w});"
 
     if mnemonic in _PACKED_BIN:
         src = ops[1]

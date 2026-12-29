@@ -2,6 +2,7 @@
 #define WW2_HOST_H
 
 #include "ww2_runtime.h"
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -11,15 +12,16 @@
 extern "C" {
 #endif
 
-// Guest memory layout (4 GB PROT_NONE mmap arena; PE sections up to 0x04165000)
+// Guest memory layout (4 GB PROT_NONE mmap arena; PE image 0x00400000..0x00A12000)
 #define WW_STACK_BASE   0x05000000u
 #define WW_STACK_SIZE   0x00400000u  // 4 MB guest stack
-#define WW_STACK_TOP    (WW_STACK_BASE + WW_STACK_SIZE - 0x100u)
+// Leave generous headroom above initial esp for CRT/startup probes
+#define WW_STACK_TOP    (WW_STACK_BASE + WW_STACK_SIZE - 0x4000u)
 #define WW_TEB_VA       0x05500000u
 #define WW_HEAP_START   0x06000000u
 #define WW_HEAP_LIMIT   0x3C000000u  // ~864 MB guest heap
 #define WW_THUNK_BASE   0x7E000000u
-#define WW_MAX_THUNKS   16384u
+#define WW_MAX_THUNKS   32768u
 
 #define WW_SCREEN_W     800
 #define WW_SCREEN_H     600
@@ -33,16 +35,20 @@ extern "C" {
 #define WW_STATE_IN_GAME       (1u << 3)
 #define WW_STATE_EDGE_SCROLL   (1u << 4)
 #define WW_STATE_FIRST_FRAME   (1u << 5)
+#define WW_STATE_PLACING_BLDG  (1u << 6)
+
+struct WWProcess;
+typedef void (*WWThunkHandler)(struct WWProcess* p);
 
 typedef struct {
     char dll[64];
     char name[128];
+    WWThunkHandler fn;   // Resolved once at registration for O(1) hot-path dispatch
+    uint8_t fallback_arity;
 } WWThunkEntry;
 
-/* A loaded module: a fixed guest base holding a synthetic PE32 image with a
- * real export directory. Torque resolves exports by walking these images,
- * so the handle cannot be a bare integer. See runtime/ww2_modules.c. */
-#define WW2_MOD_MAX 12
+/* Synthetic PE32 module image (real MZ/PE + Export Directory for Torque's PE walker). */
+#define WW2_MOD_MAX 32
 typedef struct {
     uint32_t base;
     char name[64];
@@ -55,15 +61,18 @@ typedef struct {
     bool writable;
 } WWFileHandle;
 
-#define WW_MAX_FILES 256
-#define WW_MAX_FINDS 64
+#define WW_MAX_FILES  256
+#define WW_MAX_FINDS  64
 #define WW_MAX_EVENTS 64
-#define WW_MAX_TLS   64
+#define WW_MAX_TLS    64
 
 typedef struct {
     bool used;
+    bool is_semaphore;
     bool signaled;
     bool manual_reset;
+    int32_t sem_count;
+    int32_t sem_max;
     char name[128];
 } WWEventObj;
 
@@ -90,32 +99,53 @@ typedef struct {
 
 #define WW_MSG_QUEUE_CAP 512
 
+// Zero-allocation hot-path import ring (formatted only on crash/trap or trace)
+#define WW_IMPORT_RING_LEN 32
+typedef struct {
+    const char* dll;
+    const char* sym;
+    uint32_t arg0;
+    uint32_t arg1;
+    uint32_t arg2;
+    uint32_t caller;
+} WWImportRingEntry;
+
 typedef void (*WWPresentCallback)(void* user, const uint32_t* rgba8888, int w, int h);
+typedef bool (*WWWantReadbackCallback)(void* user, uint64_t frame);
 typedef void (*WWErrorCallback)(void* user, const char* msg);
 typedef int  (*WWMessageBoxCallback)(void* user, const char* caption, const char* text, uint32_t flags);
+typedef void (*WWOpenHelpCallback)(void* user, const char* target);
 
 typedef struct WWProcess {
     CpuContext cpu; // MUST be first field so (WWProcess*)ctx cast is valid!
 
     // Paths & VFS
     char assets_dir[512];
+    char freelevels_dir[512];
     char save_dir[512];
     char cur_dir[512];
     void* android_asset_mgr; // AAssetManager* on Android, NULL on host
     void* vfs_index;
 
-    // Timing
+    // Timing & Determinism
     uint64_t boot_us;
     uint64_t paused_us;
     uint64_t pause_start_us;
+    uint64_t headless_tick_us;
+    uint64_t seed;
     bool paused;
     bool headless_fast;
+    bool headless_no_readback;
+    bool trace_imports;
+    bool trace_gl;
+    bool trace_al;
+    bool trace_vfs;
 
     // Guest heap (power-of-2 freelist)
     uint32_t heap_next;
     uint32_t free_blocks[27];
 
-    // Dynamic thunks (GetProcAddress)
+    // Dynamic thunks (GetProcAddress & PE export table)
     WWThunkEntry thunks[WW_MAX_THUNKS];
     uint32_t thunk_count;
 
@@ -136,68 +166,97 @@ typedef struct WWProcess {
     uint32_t wnd_style;
     uint32_t wnd_ex_style;
     uint32_t capture_hwnd;
+    int32_t screen_w, screen_h;
     int32_t mouse_x, mouse_y;
-    bool touch_down;         // True while finger active; false parks polled GetCursorPos away from edges
-    bool touch_mode;         // Android touch mode: park idle cursor away from screen edges
+    bool touch_down;
+    bool touch_mode;
+    bool hw_mouse_active;
     uint32_t mouse_buttons;  // MK_LBUTTON=1, MK_RBUTTON=2, MK_SHIFT=4, MK_CONTROL=8
     bool cursor_visible;
     bool shift_down;
     bool ctrl_down;
+    bool alt_down;
+    uint8_t key_state[256];  // Virtual-key state table for GetKeyState / GetAsyncKeyState
 
     // Win32 message queue
     WWWinMsg msg_q[WW_MSG_QUEUE_CAP];
     uint32_t msg_head, msg_tail, msg_count;
+    uint64_t btn_down_paced_frame;
 
-    // Cooperative render / frame stepping (CGapiApplication::Run hook)
-    uint32_t app_this_va;        // CWestwardApp* / CGapiApplication*
-    uint32_t render_thread_fn;   // Registered CreateThread start routine
-    uint32_t render_thread_arg;  // Parameter to render thread
-    bool cooperative_running;
+    // Frame / presentation state
     bool frame_presented;
     bool first_nonblack_presented;
-    uint32_t* present_rgba;      // 800x600 RGBA8888 host copy
     uint64_t frame_count;
-    uint32_t max_frames;         // Optional host headless limit (0 = unlimited)
+    uint32_t max_frames;     // Host headless limit (0 = unlimited)
+    uint64_t fps_window_start_us;
+    uint32_t fps_window_frames;
+    atomic_int fps_x10;      // Measured FPS * 10 (e.g. 600 = 60.0 FPS)
+
+    // Callbacks
     WWPresentCallback on_present;
+    WWWantReadbackCallback want_readback;
     WWErrorCallback on_error;
     WWMessageBoxCallback on_messagebox;
-    uint32_t* (*on_decode_image)(void* user, const uint8_t* data, size_t size, int* out_w, int* out_h);
+    WWOpenHelpCallback on_open_help;
     void* cb_user;
 
+    // Boot progress (drives Android startup splash bar)
+    atomic_int boot_stage;
+    atomic_int boot_assets_loaded;
+
     // Lifecycle
-    bool quit_requested;
+    atomic_bool quit_requested;
     bool exited;
     int exit_code;
     jmp_buf exit_jb;
     bool exit_jb_valid;
 
     // Subsystem opaque states
-    void* gapi_state;
+    void* gl_state;
     void* gdi_state;
     void* audio_state;
-    void* zlib_state;
 
-    // UI / IME state
+    // UI / IME / gameplay gating state
     bool muted;
     bool ime_visible;
     bool ime_numeric;
     uint32_t ime_box_va;
     int32_t ime_x, ime_y, ime_w, ime_h;
     uint64_t last_menu_frame;
+    uint64_t last_gameplay_frame;
+    bool in_gameplay_gui;
+    bool placing_building;
+    char root_gui_name[64];
+    char top_gui_name[64];
+    int32_t canvas_layers;
 
     // Last error message
     char last_error[384];
 
-    // Android virtual camera pad (bit 0=Left, 1=Right, 2=Up, 3=Down)
-    uint8_t cam_pad_mask;
-    bool cam_pad_prev_active;
+    // Android virtual 360° analog camera pad (-1000..1000 per axis)
+    atomic_int cam_pad_dx;
+    atomic_int cam_pad_dy;
+    uint8_t cam_pad_keys_mask; // Active WASD bits synthesized if needed
 } WWProcess;
 
+// Global crash diagnostics (zero-snprintf hot path)
+extern uint32_t g_ww2_last_va;
+extern const char* g_ww2_last_dll;
+extern const char* g_ww2_last_sym;
+extern WWImportRingEntry g_ww2_import_ring[WW_IMPORT_RING_LEN];
+extern unsigned g_ww2_import_ring_pos;
+extern uint32_t g_ww2_esp_now;
+extern uint32_t g_ww2_esp_high;
+extern unsigned g_ww2_import_count;
+void ww2_dump_import_ring(FILE* out);
+
 // Process lifecycle
-bool ww_process_init(WWProcess* p, uint8_t* arena, const char* assets_dir, const char* save_dir, void* android_asset_mgr);
+bool ww_process_init(WWProcess* p, uint8_t* arena, const char* assets_dir,
+                     const char* save_dir, void* android_asset_mgr);
 bool ww_process_load_image(WWProcess* p, const void* image_data, size_t image_size);
 int  ww_process_run(WWProcess* p);
 void ww_process_shutdown(WWProcess* p);
+void ww2_exit_unwind(WWProcess* p, int code);
 
 // Guest memory & heap helpers
 uint32_t ww_heap_alloc(WWProcess* p, uint32_t bytes, bool zero);
@@ -205,10 +264,38 @@ uint32_t ww_heap_realloc(WWProcess* p, uint32_t ptr, uint32_t bytes, bool zero);
 uint32_t ww_heap_size(WWProcess* p, uint32_t ptr);
 bool     ww_heap_free(WWProcess* p, uint32_t ptr);
 uint32_t ww_register_thunk(WWProcess* p, const char* dll, const char* name);
-/* Import helpers shared with runtime/ww2_win32_ext.c */
-uint32_t arg_u32(CpuContext* c, uint32_t idx);
-void ret_stdcall(CpuContext* c, uint32_t nargs, uint32_t ret_val);
+
+// ABI helpers shared across runtime modules
+static inline uint32_t arg_u32(const CpuContext* c, uint32_t idx) {
+    return mem_rd32(c->mem, c->esp + 4u + idx * 4u);
+}
+
+static inline float arg_f32(const CpuContext* c, uint32_t idx) {
+    uint32_t bits = mem_rd32(c->mem, c->esp + 4u + idx * 4u);
+    float v;
+    memcpy(&v, &bits, 4);
+    return v;
+}
+
+static inline double arg_f64(const CpuContext* c, uint32_t slot_idx) {
+    uint64_t bits = mem_rd64(c->mem, c->esp + 4u + slot_idx * 4u);
+    double v;
+    memcpy(&v, &bits, 8);
+    return v;
+}
+
+static inline void ret_stdcall(CpuContext* c, uint32_t nargs, uint32_t ret_val) {
+    c->eax = ret_val;
+    c->esp += 4u + nargs * 4u;
+}
+
+static inline void ret_cdecl(CpuContext* c, uint32_t ret_val) {
+    c->eax = ret_val;
+    c->esp += 4u;
+}
+
 void read_cstr(CpuContext* c, uint32_t va, char* out, size_t cap);
+void read_wstr(CpuContext* c, uint32_t va, char* out, size_t cap);
 uint32_t write_cstr(CpuContext* c, uint32_t va, uint32_t cap, const char* s);
 WWFileHandle* get_file(WWProcess* p, uint32_t h);
 bool ww2_win32_ext_call(WWProcess* p, const char* sym);
@@ -216,7 +303,7 @@ bool ww2_win32_ext_call(WWProcess* p, const char* sym);
 uint32_t ww_module_load(WWProcess* p, const char* dll);
 const char* ww_module_name(WWProcess* p, uint32_t base);
 bool ww_guest_protect_rw(WWProcess* p, uint32_t va, uint32_t size);
-bool     ww_dispatch_external(WWProcess* p, uint32_t va);
+bool ww_dispatch_external(WWProcess* p, uint32_t va);
 
 // Timing
 uint64_t ww_now_us(WWProcess* p);
@@ -225,6 +312,7 @@ void     ww_set_paused(WWProcess* p, bool paused);
 
 // VFS
 bool  ww_vfs_init(WWProcess* p);
+void  ww_vfs_mount_freelevels(WWProcess* p, const char* freelevels_dir);
 void  ww_vfs_shutdown(WWProcess* p);
 FILE* ww_vfs_open_read(WWProcess* p, const char* win_path, size_t* out_size);
 FILE* ww_vfs_open_write(WWProcess* p, const char* win_path, bool create_always, bool append);
@@ -246,58 +334,44 @@ void ww_inject_mouse_button(WWProcess* p, int btn, bool down, int32_t gx, int32_
 void ww_inject_mouse_wheel(WWProcess* p, int32_t delta, int32_t gx, int32_t gy);
 void ww_inject_key(WWProcess* p, uint32_t vk, bool down);
 void ww_inject_char(WWProcess* p, uint16_t ch);
-void ww_set_camera_pad(WWProcess* p, uint8_t mask);
+void ww_set_camera_pad_vec(WWProcess* p, int16_t dx, int16_t dy);
 void ww_request_quit(WWProcess* p);
 
 // Import handlers by DLL
 bool ww_win32_call(WWProcess* p, const char* dll, const char* sym);
 bool ww_gdi_call(WWProcess* p, const char* dll, const char* sym);
-bool ww_gapidraw_call(WWProcess* p, const char* dll, const char* sym);
-bool ww_bass_call(WWProcess* p, const char* dll, const char* sym);
-bool ww2_gl_dynamic_call(WWProcess* p, const char* dll, const char* sym);
-bool ww2_al_dynamic_call(WWProcess* p, const char* dll, const char* sym);
+
+// OpenGL 1.x / GLU / WGL bridge
 void ww2_gl_init(WWProcess* p);
 void ww2_gl_shutdown(WWProcess* p);
+void ww2_gl_present(WWProcess* p);
+WWThunkHandler ww2_gl_resolve_handler(const char* sym, uint8_t* out_fallback_arity);
+bool ww2_gl_dynamic_call(WWProcess* p, const char* dll, const char* sym);
+
+// OpenAL 1.1 -> miniaudio bridge
 void ww2_al_init(WWProcess* p);
 void ww2_al_shutdown(WWProcess* p);
 void ww2_al_set_paused(WWProcess* p, bool paused);
-
-bool ww_zlib_call(WWProcess* p, const char* dll, const char* sym);
-
-// GapiDraw + GDI bridge
-void     ww2_gl_init(WWProcess* p);
-void     ww2_gl_shutdown(WWProcess* p);
-uint32_t ww_gapidraw_acquire_surface_dc(WWProcess* p, uint32_t surf_va);
-void     ww_gapidraw_release_surface_dc(WWProcess* p, uint32_t surf_va, uint32_t hdc);
-bool     ww_gapidraw_get_dc_pixels(WWProcess* p, uint32_t hdc, uint32_t** out_rgba, int* out_w, int* out_h);
+void ww2_al_set_muted(WWProcess* p, bool muted);
+WWThunkHandler ww2_al_resolve_handler(const char* sym);
+bool ww2_al_dynamic_call(WWProcess* p, const char* dll, const char* sym);
 
 // GDI lifecycle
 void     ww_gdi_init(WWProcess* p);
 void     ww_gdi_shutdown(WWProcess* p);
-uint32_t ww_gdi_alloc_surface_dc(WWProcess* p, uint32_t surf_va);
-void     ww_gdi_free_dc(WWProcess* p, uint32_t hdc);
 uint32_t ww_gdi_get_window_dc(WWProcess* p, uint32_t hwnd);
-
-// Audio (BASS 2.1) lifecycle
-void ww2_al_init(WWProcess* p);
-void ww2_al_shutdown(WWProcess* p);
-void ww2_al_set_paused(WWProcess* p, bool paused);
-void ww_bass_set_muted(WWProcess* p, bool muted);
-
-// zlib1 lifecycle
-void ww_zlib_init(WWProcess* p);
-void ww_zlib_shutdown(WWProcess* p);
-
-// SecuROM Idiom F dispatcher hook
-bool ww_securom_f_dispatch(WWProcess* p, uint32_t va);
+void     ww_gdi_free_dc(WWProcess* p, uint32_t hdc);
 
 // Guest calling helpers
 void ww_call_guest_stdcall4(WWProcess* p, uint32_t fn_va, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3);
-void ww_call_guest_thiscall0(WWProcess* p, uint32_t fn_va, uint32_t this_va);
-void ww_call_guest_thiscall2(WWProcess* p, uint32_t fn_va, uint32_t this_va, uint32_t a0, uint32_t a1);
+
+// Engine hooks & UI state introspection (runtime/ww2_hooks.c)
+void     ww2_hooks_reset(void);
+void     ww2_hooks_tick(WWProcess* p);
+uint32_t ww_get_ui_state(WWProcess* p);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif // WW_RUNTIME_H
+#endif // WW2_HOST_H

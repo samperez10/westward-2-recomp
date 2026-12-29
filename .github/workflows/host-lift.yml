@@ -1,4 +1,4 @@
-name: Host lift and build
+name: Host lift, build and CTests
 
 on:
   push:
@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 jobs:
-  lift-and-build:
+  lift-and-test:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -23,45 +23,41 @@ jobs:
           python3 -m pip install --upgrade pip
           python3 -m pip install pefile capstone
 
-      # The retail build is fetched from the assets-ww2 release on this
-      # repository. tools/verify_assets.py fails closed on any byte difference,
-      # so a substituted archive fails the run instead of changing the lift.
       - name: Download retail archive from assets-ww2 release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p /tmp/ww2-archive /tmp/ww2
           gh release download assets-ww2 --dir /tmp/ww2-archive --pattern "*.7z"
-          7z x /tmp/ww2-archive/*.7z -o/tmp/ww2 -y > /dev/null
+          for arc in /tmp/ww2-archive/*.7z; do
+            7z x "$arc" -o/tmp/ww2 -y > /dev/null
+          done
           RETAIL="$(dirname "$(find /tmp/ww2 -iname 'Westward_II.exe' | head -n 1)")"
           echo "RETAIL=${RETAIL}" >> "$GITHUB_ENV"
+          FL="$(find /tmp/ww2 -maxdepth 3 -type d -iname 'freelevels' | head -n 1 || true)"
+          echo "FREELEVELS=${FL}" >> "$GITHUB_ENV"
           ls -la "${RETAIL}"
 
       - name: Verify pinned hashes
         run: python3 tools/verify_assets.py --dir "$RETAIL"
 
-      - name: Static lift
-        run: python3 tools/ww2_lift.py "$RETAIL/Westward_II.exe" -o generated --tus 16
+      - name: Static lift & 5-gate pre-flight audit
+        run: |
+          python3 tools/ww2_lift.py "$RETAIL/Westward_II.exe" -o generated --tus 16
+          python3 tools/audit_lift.py generated/exe/recomp_manifest.json runtime
 
-      - name: Configure
+      - name: Configure & Build (-O3)
         run: |
           cmake -B build -G Ninja \
             -DCMAKE_C_COMPILER=clang \
-            -DCMAKE_C_FLAGS="-O1" \
-            -DWW_ASSETS="$RETAIL"
+            -DWW_OPT_LEVEL="-O3" \
+            -DWW_ASSETS="$RETAIL" \
+            -DWW_FREELEVELS="$FREELEVELS"
+          cmake --build build -j"$(nproc)"
 
-      - name: Build
-        run: cmake --build build -j"$(nproc)"
-
-      - name: Lift statistics
+      - name: Run mandatory host CTests
         run: |
-          python3 - <<'PY'
-          import json
-          m = json.load(open('generated/exe/recomp_manifest.json'))
-          print({k: m[k] for k in ('functions', 'emitted_instructions',
-                                   'unhandled_mnemonics', 'seeds_dropped')})
-          print('input', m['input_sha256'][:16])
-          PY
+          ctest --test-dir build --output-on-failure -j4
 
       - name: Upload host binary
         uses: actions/upload-artifact@v4

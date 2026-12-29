@@ -1,28 +1,20 @@
-/* Synthetic PE32 module images.
+/* Synthetic PE32 module images for LoadLibraryA / GetModuleHandleA.
  *
- * Torque does not only call GetProcAddress. It treats the handle returned by
- * LoadLibraryA / GetModuleHandleA as a mapped image: it reads e_lfanew at
- * [handle+0x3C], walks to the optional header, follows DataDirectory[0] to the
- * export directory and then resolves by name itself. A bare integer handle
- * (what the Westward 1 runtime returned) faults the moment it is touched.
- *
- * So each loaded module gets a real, page-aligned PE32 image at a fixed guest
- * base, with a real export directory. Every exported name maps through an
- * import thunk, so both resolution paths — the engine's own walk and our
- * GetProcAddress — end at the same dispatch.
- *
- * Stored function addresses are RVAs: (thunk_va - base), because the engine
- * adds the image base back before calling. The wrap-around is intentional.
+ * Torque walks module handles as real PE32 images ([handle+0x3C] -> OptionalHeader
+ * -> DataDirectory[0] -> Export Directory) in addition to calling GetProcAddress.
+ * Each loaded module receives a page-aligned synthetic PE32 image with an ASCII-sorted
+ * export directory whose function RVAs resolve directly to our O(1) thunk table.
  */
 #include "ww2_host.h"
 #include "ww2_export_names.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
 #define WW2_MOD_BASE0    0x70000000u
-#define WW2_MOD_STRIDE   0x01000000u
+#define WW2_MOD_STRIDE   0x00400000u
 #define WW2_MOD_CODE_RVA 0x1000u
 #define WW2_MOD_SEC_OFF  0x138u   /* 0x58 optional header + 0xE0 */
 
@@ -45,16 +37,22 @@ static bool is_gl_dll(const char* d) {
            !strcasecmp(d, "glu2d3d") || !strcasecmp(d, "glu2d3d.dll");
 }
 
-/* Which layer should receive a call to this name. Keeps a GL name looked up
- * through the kernel32 image from being dispatched as a kernel32 function. */
+static bool is_al_dll(const char* d) {
+    return !strcasecmp(d, "openal32") || !strcasecmp(d, "openal32.dll") ||
+           !strcasecmp(d, "wrap_oal") || !strcasecmp(d, "wrap_oal.dll");
+}
+
+/* Route GL/GLU/AL export names to their owning subsystem even when looked up
+ * through another module's synthetic export table. */
 static const char* implementing_dll(const char* module, const char* name) {
-    /* StdCall decorations (_glAccum@8) must still route to the GL layer,
-     * otherwise every decorated alias becomes a thunk of its own. */
     const char* n = (name[0] == '_') ? name + 1 : name;
-    if (!strncmp(n, "gl", 2) || !strncmp(n, "wgl", 3))
+    if (!strncmp(n, "gl", 2) || !strncmp(n, "wgl", 3) || !strncmp(n, "glu", 3) ||
+        !strcmp(n, "dxLostSurface")) {
         return is_gl_dll(module) ? module : "opengl32.dll";
-    if (!strncmp(n, "al", 2) || !strncmp(n, "alc", 3))
-        return "OpenAL32.dll";
+    }
+    if (!strncmp(n, "al", 2) || !strncmp(n, "alc", 3)) {
+        return is_al_dll(module) ? module : "OpenAL32.dll";
+    }
     return module;
 }
 
@@ -82,7 +80,7 @@ static bool build_image(WWProcess* p, uint32_t base, const char* dll) {
     img[1] = 'Z';
     put32(img, 0x3C, 0x40u); /* e_lfanew */
 
-    /* PE signature + file header */
+    /* PE signature + COFF file header */
     img[0x40] = 'P';
     img[0x41] = 'E';
     put16(img, 0x44, 0x014Cu);  /* Machine: i386 */
@@ -90,7 +88,7 @@ static bool build_image(WWProcess* p, uint32_t base, const char* dll) {
     put16(img, 0x54, 0x00E0u);  /* SizeOfOptionalHeader */
     put16(img, 0x56, 0x2102u);  /* EXECUTABLE_IMAGE | 32BIT_MACHINE | DLL */
 
-    /* Optional header at 0x58 */
+    /* PE32 Optional header at 0x58 */
     put16(img, 0x58, 0x010Bu);  /* Magic: PE32 */
     put32(img, 0x5C, span);     /* SizeOfCode */
     put32(img, 0x6C, dir_rva);  /* BaseOfCode */
@@ -104,24 +102,24 @@ static bool build_image(WWProcess* p, uint32_t base, const char* dll) {
     put16(img, 0x9C, 2u);       /* Subsystem: GUI */
     put32(img, 0xB4, 16u);      /* NumberOfRvaAndSizes */
     put32(img, 0xB8, dir_rva);  /* DataDirectory[0].VirtualAddress */
-    put32(img, 0xBC, 40u);      /* DataDirectory[0].Size */
+    put32(img, 0xBC, 40u);      /* DataDirectory[0].Size (40 so thunk RVAs aren't seen as forwarders) */
 
-    /* One section covering everything after the headers */
+    /* One section covering headers + export table */
     memcpy(img + WW2_MOD_SEC_OFF, ".rdata", 6);
-    put32(img, WW2_MOD_SEC_OFF + 0x08, total - dir_rva); /* VirtualSize */
-    put32(img, WW2_MOD_SEC_OFF + 0x0C, dir_rva);         /* VirtualAddress */
-    put32(img, WW2_MOD_SEC_OFF + 0x10, total - dir_rva); /* SizeOfRawData */
-    put32(img, WW2_MOD_SEC_OFF + 0x14, dir_rva);         /* PointerToRawData */
-    put32(img, WW2_MOD_SEC_OFF + 0x24, 0x40000040u);     /* INITIALIZED_DATA|READ */
+    put32(img, WW2_MOD_SEC_OFF + 0x08, total - dir_rva);
+    put32(img, WW2_MOD_SEC_OFF + 0x0C, dir_rva);
+    put32(img, WW2_MOD_SEC_OFF + 0x10, total - dir_rva);
+    put32(img, WW2_MOD_SEC_OFF + 0x14, dir_rva);
+    put32(img, WW2_MOD_SEC_OFF + 0x24, 0x40000040u);
 
     /* Export directory */
-    put32(img, dir_rva + 0x0C, dll_rva);  /* Name */
-    put32(img, dir_rva + 0x10, 1u);       /* OrdinalBase */
-    put32(img, dir_rva + 0x14, n);        /* NumberOfFunctions */
-    put32(img, dir_rva + 0x18, n);        /* NumberOfNames */
-    put32(img, dir_rva + 0x1C, funcs_rva);/* AddressOfFunctions */
-    put32(img, dir_rva + 0x20, names_rva);/* AddressOfNames */
-    put32(img, dir_rva + 0x24, ords_rva); /* AddressOfNameOrdinals */
+    put32(img, dir_rva + 0x0C, dll_rva);
+    put32(img, dir_rva + 0x10, 1u);
+    put32(img, dir_rva + 0x14, n);
+    put32(img, dir_rva + 0x18, n);
+    put32(img, dir_rva + 0x1C, funcs_rva);
+    put32(img, dir_rva + 0x20, names_rva);
+    put32(img, dir_rva + 0x24, ords_rva);
 
     uint32_t off = strs_rva;
     for (unsigned i = 0; i < n; i++) {
@@ -135,14 +133,26 @@ static bool build_image(WWProcess* p, uint32_t base, const char* dll) {
         put16(img, ords_rva + 2u * i, (uint16_t)i);
     }
     memcpy(img + dll_rva, dll, dll_len);
+
+    if (getenv("WW2_DUMP_MODULE")) {
+        char path[256];
+        snprintf(path, sizeof(path), "%s/%.*s.bin", getenv("WW2_DUMP_MODULE"),
+                 (int)strcspn(dll, "."), dll);
+        FILE* f = fopen(path, "wb");
+        if (f) {
+            fwrite(img, 1, span, f);
+            fclose(f);
+        }
+    }
     return true;
 }
 
 uint32_t ww_module_load(WWProcess* p, const char* dll) {
     char name[64];
     snprintf(name, sizeof(name), "%s", (dll && dll[0]) ? dll : "KERNEL32.DLL");
-    for (uint32_t i = 0; i < p->module_count; i++)
+    for (uint32_t i = 0; i < p->module_count; i++) {
         if (!strcasecmp(p->modules[i].name, name)) return p->modules[i].base;
+    }
     if (p->module_count >= WW2_MOD_MAX) {
         fprintf(stderr, "[WW2] module table full, cannot load %s\n", name);
         return 0;
@@ -157,7 +167,8 @@ uint32_t ww_module_load(WWProcess* p, const char* dll) {
 }
 
 const char* ww_module_name(WWProcess* p, uint32_t base) {
-    for (uint32_t i = 0; i < p->module_count; i++)
+    for (uint32_t i = 0; i < p->module_count; i++) {
         if (p->modules[i].base == base) return p->modules[i].name;
+    }
     return "KERNEL32.DLL";
 }

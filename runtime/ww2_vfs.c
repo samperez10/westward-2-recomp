@@ -13,22 +13,25 @@
 #ifdef WW_ANDROID_APP
 #include <android/asset_manager.h>
 #include <android/log.h>
-#define VFS_LOG(...) __android_log_print(ANDROID_LOG_INFO, "WWVfs", __VA_ARGS__)
+#define VFS_LOG(...) __android_log_print(ANDROID_LOG_INFO, "WW2Vfs", __VA_ARGS__)
 #else
 #define VFS_LOG(...) ((void)0)
 #endif
 
-static void vfs_mkdir_p(const char* path) {
+static bool vfs_mkdir_p(const char* path) {
+    if (!path || !path[0]) return false;
     char tmp[1024];
     snprintf(tmp, sizeof(tmp), "%s", path);
     for (char* s = tmp + 1; *s; s++) {
         if (*s == '/') {
             *s = '\0';
-            mkdir(tmp, 0755);
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return false;
             *s = '/';
         }
     }
-    mkdir(tmp, 0755);
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return false;
+    struct stat st;
+    return stat(tmp, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
 static void str_to_lower(const char* src, char* dst, size_t cap) {
@@ -135,18 +138,41 @@ typedef struct {
 } WWVfsIndex;
 
 static void vfs_index_add(WWVfsIndex* idx, const char* rel, const char* real_path, bool is_dir, uint32_t size) {
+    char low[512];
+    str_to_lower(rel, low, sizeof(low));
+    // Avoid duplicates when adding virtual parent directories
+    for (size_t i = 0; i < idx->count; i++) {
+        if (strcmp(idx->entries[i].key_lower, low) == 0) {
+            if (!is_dir && idx->entries[i].is_dir) continue;
+            free(idx->entries[i].real_path);
+            idx->entries[i].real_path = strdup(real_path);
+            idx->entries[i].is_dir = is_dir;
+            idx->entries[i].size = size;
+            return;
+        }
+    }
     if (idx->count == idx->cap) {
         size_t ncap = idx->cap ? idx->cap * 2 : 256;
         idx->entries = (WWVfsEntry*)realloc(idx->entries, ncap * sizeof(WWVfsEntry));
         idx->cap = ncap;
     }
-    char low[512];
-    str_to_lower(rel, low, sizeof(low));
     idx->entries[idx->count].key_lower = strdup(low);
     idx->entries[idx->count].real_path = strdup(real_path);
     idx->entries[idx->count].is_dir = is_dir;
     idx->entries[idx->count].size = size;
     idx->count++;
+}
+
+static void vfs_ensure_parent_dirs(WWVfsIndex* idx, const char* rel) {
+    char tmp[512];
+    snprintf(tmp, sizeof(tmp), "%s", rel);
+    for (char* s = tmp; *s; s++) {
+        if (*s == '/') {
+            *s = '\0';
+            if (tmp[0]) vfs_index_add(idx, tmp, tmp, true, 0);
+            *s = '/';
+        }
+    }
 }
 
 static void vfs_scan_host_dir(WWVfsIndex* idx, const char* base_dir, const char* rel_prefix) {
@@ -191,9 +217,6 @@ static const WWVfsEntry* vfs_find_entry(const WWVfsIndex* idx, const char* rel_l
     return NULL;
 }
 
-// Normalize a Windows path from Westward into a clean relative key:
-// - strips "C:\Westward\", "C:\WestwardSave\", "./", leading slashes
-// - flags is_save if under C:\WestwardSave or Sandlot Games\Westward
 static bool vfs_normalize_path(const WWProcess* p, const char* win_path, char* out_rel, size_t cap, bool* out_is_save) {
     *out_is_save = false;
     if (!win_path || !win_path[0]) { out_rel[0] = '\0'; return false; }
@@ -209,22 +232,22 @@ static bool vfs_normalize_path(const WWProcess* p, const char* win_path, char* o
     norm[j] = '\0';
 
     const char* s = norm;
-    // Strip drive prefix like "C:/"
     if (isalpha((unsigned char)s[0]) && s[1] == ':') {
         s += 2;
         if (*s == '/') s++;
     }
-    // Check save root prefixes
-    if (strncasecmp(s, "WestwardSave/", 13) == 0) {
-        *out_is_save = true;
-        s += 13;
-    } else if (strcasecmp(s, "WestwardSave") == 0) {
-        *out_is_save = true;
-        s += 12;
+    if (strncasecmp(s, "Westward2Save/", 14) == 0) {
+        *out_is_save = true; s += 14;
+    } else if (strcasecmp(s, "Westward2Save") == 0) {
+        *out_is_save = true; s += 13;
+    } else if (strncasecmp(s, "Westward2/", 10) == 0) {
+        s += 10;
+    } else if (strcasecmp(s, "Westward2") == 0) {
+        s += 9;
+    } else if (strncasecmp(s, "WestwardSave/", 13) == 0) {
+        *out_is_save = true; s += 13;
     } else if (strncasecmp(s, "Westward/", 9) == 0) {
         s += 9;
-    } else if (strcasecmp(s, "Westward") == 0) {
-        s += 8;
     } else if (p->assets_dir[0] && strncasecmp(norm, p->assets_dir, strlen(p->assets_dir)) == 0) {
         s = norm + strlen(p->assets_dir);
         if (*s == '/') s++;
@@ -236,25 +259,92 @@ static bool vfs_normalize_path(const WWProcess* p, const char* win_path, char* o
 
     while (*s == '/') s++;
     while (s[0] == '.' && s[1] == '/') s += 2;
-    if (strncasecmp(s, "Sandlot Games/Westward", 22) == 0) {
+    if (strncasecmp(s, "Sandlot Games/Westward 2", 24) == 0) {
         *out_is_save = true;
     }
     snprintf(out_rel, cap, "%s", s);
-    // Strip trailing slash
     size_t len = strlen(out_rel);
     while (len > 0 && out_rel[len - 1] == '/') out_rel[--len] = '\0';
     return true;
 }
 
+// Mount the 6 official Sandlot Free Sandbox DLC levels:
+//   <level>/$0/*     -> assets/data/missions/sandlot/sandbox/
+//   <level>/$1/*.png -> assets/client/ui/sandbox/
+static void vfs_scan_freelevels(WWVfsIndex* idx, const char* fl_dir) {
+    DIR* top = opendir(fl_dir);
+    if (!top) return;
+    struct dirent* de;
+    int mounted = 0;
+    while ((de = readdir(top)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        char sub0[1024], sub1[1024];
+        snprintf(sub0, sizeof(sub0), "%s/%s/$0", fl_dir, de->d_name);
+        snprintf(sub1, sizeof(sub1), "%s/%s/$1", fl_dir, de->d_name);
+
+        DIR* d0 = opendir(sub0);
+        if (d0) {
+            struct dirent* f;
+            while ((f = readdir(d0)) != NULL) {
+                if (f->d_name[0] == '.') continue;
+                char full[1024], rel[512];
+                snprintf(full, sizeof(full), "%s/%s", sub0, f->d_name);
+                struct stat st;
+                if (stat(full, &st) == 0 && !S_ISDIR(st.st_mode)) {
+                    snprintf(rel, sizeof(rel), "assets/data/missions/sandlot/sandbox/%s", f->d_name);
+                    vfs_ensure_parent_dirs(idx, rel);
+                    vfs_index_add(idx, rel, full, false, (uint32_t)st.st_size);
+                    mounted++;
+                }
+            }
+            closedir(d0);
+        }
+
+        DIR* d1 = opendir(sub1);
+        if (d1) {
+            struct dirent* f;
+            while ((f = readdir(d1)) != NULL) {
+                if (f->d_name[0] == '.') continue;
+                char full[1024], rel[512];
+                snprintf(full, sizeof(full), "%s/%s", sub1, f->d_name);
+                struct stat st;
+                if (stat(full, &st) == 0 && !S_ISDIR(st.st_mode)) {
+                    snprintf(rel, sizeof(rel), "assets/client/ui/sandbox/%s", f->d_name);
+                    vfs_ensure_parent_dirs(idx, rel);
+                    vfs_index_add(idx, rel, full, false, (uint32_t)st.st_size);
+                    mounted++;
+                }
+            }
+            closedir(d1);
+        }
+    }
+    closedir(top);
+    if (mounted > 0) {
+        VFS_LOG("Mounted %d official free Sandbox level files from %s", mounted, fl_dir);
+    }
+}
+
+void ww_vfs_mount_freelevels(WWProcess* p, const char* freelevels_dir) {
+    if (!p || !p->vfs_index || !freelevels_dir || !freelevels_dir[0]) return;
+    snprintf(p->freelevels_dir, sizeof(p->freelevels_dir), "%s", freelevels_dir);
+    WWVfsIndex* idx = (WWVfsIndex*)p->vfs_index;
+    vfs_scan_freelevels(idx, freelevels_dir);
+    if (idx->count > 1) qsort(idx->entries, idx->count, sizeof(WWVfsEntry), vfs_entry_cmp);
+}
+
 bool ww_vfs_init(WWProcess* p) {
     WWVfsIndex* idx = (WWVfsIndex*)calloc(1, sizeof(WWVfsIndex));
     if (!idx) return false;
-    if (p->save_dir[0]) vfs_mkdir_p(p->save_dir);
+    if (p->save_dir[0] && !vfs_mkdir_p(p->save_dir)) {
+        fprintf(stderr, "[WW2Vfs] ERROR: cannot create writable save_dir '%s'\n", p->save_dir);
+        free(idx);
+        return false;
+    }
 
 #ifdef WW_ANDROID_APP
     if (p->android_asset_mgr) {
         AAssetManager* mgr = (AAssetManager*)p->android_asset_mgr;
-        AAsset* di = AAssetManager_open(mgr, "ww/dir_index.txt", AASSET_MODE_BUFFER);
+        AAsset* di = AAssetManager_open(mgr, "ww2/dir_index.txt", AASSET_MODE_BUFFER);
         if (di) {
             size_t sz = (size_t)AAsset_getLength(di);
             char* buf = (char*)malloc(sz + 1);
@@ -277,11 +367,12 @@ bool ww_vfs_init(WWProcess* p) {
                             char rel[512], asset_p[512];
                             if (t1[0]) {
                                 snprintf(rel, sizeof(rel), "%s/%s", t1, fname);
-                                snprintf(asset_p, sizeof(asset_p), "ww/assets/%s/%s", t1, fname);
+                                snprintf(asset_p, sizeof(asset_p), "ww2/assets/%s/%s", t1, fname);
                             } else {
                                 snprintf(rel, sizeof(rel), "%s", fname);
-                                snprintf(asset_p, sizeof(asset_p), "ww/assets/%s", fname);
+                                snprintf(asset_p, sizeof(asset_p), "ww2/assets/%s", fname);
                             }
+                            vfs_ensure_parent_dirs(idx, rel);
                             vfs_index_add(idx, rel, asset_p, false, fsz);
                         }
                     } else if (line[0] == 'D' && line[1] == '\t') {
@@ -298,6 +389,13 @@ bool ww_vfs_init(WWProcess* p) {
 #endif
     if (p->assets_dir[0] && idx->count == 0) {
         vfs_scan_host_dir(idx, p->assets_dir, "");
+        // Auto-detect sibling freelevels/ directory if present next to retail folder
+        char sib[1024];
+        snprintf(sib, sizeof(sib), "%s/../freelevels", p->assets_dir);
+        struct stat st;
+        if (stat(sib, &st) == 0 && S_ISDIR(st.st_mode)) {
+            vfs_scan_freelevels(idx, sib);
+        }
     }
     if (idx->count > 1) qsort(idx->entries, idx->count, sizeof(WWVfsEntry), vfs_entry_cmp);
     p->vfs_index = idx;
@@ -329,7 +427,6 @@ static bool vfs_find_in_save_ci(const char* save_dir, const char* rel, char* out
     snprintf(out, cap, "%s/%s", save_dir, rel);
     struct stat st;
     if (stat(out, &st) == 0) return true;
-    // Case-insensitive walk inside save_dir
     char cur[1024];
     snprintf(cur, sizeof(cur), "%s", save_dir);
     char copy[512];
@@ -364,7 +461,7 @@ FILE* ww_vfs_open_read(WWProcess* p, const char* win_path, size_t* out_size) {
     bool is_save = false;
     if (!vfs_normalize_path(p, win_path, rel, sizeof(rel), &is_save)) return NULL;
 
-    // 1. Always check writable save_dir first (overrides read-only assets if saved)
+    // 1. Check writable save_dir first (overrides read-only assets if saved)
     char save_path[1024];
     if (p->save_dir[0] && rel[0] && vfs_find_in_save_ci(p->save_dir, rel, save_path, sizeof(save_path))) {
         struct stat st;
@@ -381,14 +478,15 @@ FILE* ww_vfs_open_read(WWProcess* p, const char* win_path, size_t* out_size) {
     char low[512];
     str_to_lower(rel, low, sizeof(low));
     const WWVfsEntry* e = vfs_find_entry((const WWVfsIndex*)p->vfs_index, low);
-    if (getenv("WW_TRACE_VFS")) {
+    if (p->trace_vfs) {
         fprintf(stderr, "[VFS] open_read('%s') -> rel='%s' %s (sz=%u)\n",
                 win_path, rel, (e && !e->is_dir) ? e->real_path : "NOT_FOUND", e ? e->size : 0u);
     }
     if (!e || e->is_dir) return NULL;
+    atomic_fetch_add(&p->boot_assets_loaded, 1);
 
 #ifdef WW_ANDROID_APP
-    if (p->android_asset_mgr && strncmp(e->real_path, "ww/", 3) == 0) {
+    if (p->android_asset_mgr && strncmp(e->real_path, "ww2/", 4) == 0) {
         AAsset* a = AAssetManager_open((AAssetManager*)p->android_asset_mgr, e->real_path, AASSET_MODE_BUFFER);
         if (!a) return NULL;
         size_t sz = (size_t)AAsset_getLength(a);
@@ -416,7 +514,7 @@ FILE* ww_vfs_open_write(WWProcess* p, const char* win_path, bool create_always, 
     char* slash = strrchr(host, '/');
     if (slash) {
         *slash = '\0';
-        vfs_mkdir_p(host);
+        if (!vfs_mkdir_p(host)) return NULL;
         *slash = '/';
     }
     if (append) return fopen(host, "a+b");
@@ -471,9 +569,7 @@ bool ww_vfs_exists(WWProcess* p, const char* win_path, bool* is_dir) {
 bool ww_vfs_mkdir(WWProcess* p, const char* win_path) {
     char host[1024];
     ww_vfs_resolve_writable(p, win_path, host, sizeof(host));
-    vfs_mkdir_p(host);
-    struct stat st;
-    return stat(host, &st) == 0 && S_ISDIR(st.st_mode);
+    return vfs_mkdir_p(host);
 }
 
 bool ww_vfs_delete(WWProcess* p, const char* win_path) {
@@ -502,6 +598,8 @@ bool ww_vfs_copy(WWProcess* p, const char* src_win, const char* dst_win) {
 }
 
 static bool wildcard_match_ci(const char* pat, const char* str) {
+    // Win32 FindFirstFile treats "*.*" as matching all names (including names with no dot)
+    if (strcmp(pat, "*.*") == 0) return true;
     while (*pat) {
         if (*pat == '*') {
             while (*pat == '*') pat++;
@@ -544,7 +642,6 @@ bool ww_vfs_list_dir(WWProcess* p, const char* win_dir, const char* pattern, WWF
     str_to_lower(rel, low_dir, sizeof(low_dir));
     size_t dir_len = strlen(low_dir);
 
-    // 1. Scan save_dir matching directory
     char save_path[1024];
     if (p->save_dir[0]) {
         if (rel[0]) snprintf(save_path, sizeof(save_path), "%s/%s", p->save_dir, rel);
@@ -566,7 +663,6 @@ bool ww_vfs_list_dir(WWProcess* p, const char* win_dir, const char* pattern, WWF
         }
     }
 
-    // 2. Scan indexed read-only assets
     const WWVfsIndex* idx = (const WWVfsIndex*)p->vfs_index;
     if (idx) {
         for (size_t i = 0; i < idx->count; i++) {

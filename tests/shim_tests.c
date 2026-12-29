@@ -1,0 +1,248 @@
+/* Unit tests for Westward II runtime shims (VFS, heap, Win32/unicows ABI,
+ * SIMD shifts, OpenGL double marshalling, OpenAL cdecl queues, noreturn unwind).
+ */
+#define _GNU_SOURCE
+#include "ww2_host.h"
+#include "ww2_simd.h"
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+
+static int g_pass = 0;
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "[SHIM FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg)); \
+        exit(1); \
+    } \
+    g_pass++; \
+} while (0)
+
+// Provide stubs for lifted table/entry when linking standalone shim_tests
+void ww2_exe_dispatch(CpuContext* ctx, uint32_t va) {
+    (void)ctx; (void)va;
+}
+void recomp_run_entry(CpuContext* ctx) {
+    (void)ctx;
+}
+
+static uint32_t push_u32(WWProcess* p, uint32_t v) {
+    p->cpu.esp -= 4u;
+    mem_wr32(p->cpu.mem, p->cpu.esp, v);
+    return p->cpu.esp;
+}
+
+static uint32_t call_stdcall_thunk(WWProcess* p, const char* dll, const char* sym,
+                                   const uint32_t* args, uint32_t nargs, uint32_t* out_esp_delta) {
+    uint32_t va = ww_register_thunk(p, dll, sym);
+    CHECK(va >= WW_THUNK_BASE, "thunk registration failed");
+    uint32_t esp_before = p->cpu.esp;
+    for (int i = (int)nargs - 1; i >= 0; i--) {
+        push_u32(p, args[i]);
+    }
+    push_u32(p, 0x00401234u); // synthetic return address
+    recomp_import_call(&p->cpu, va, dll, sym);
+    *out_esp_delta = p->cpu.esp - esp_before;
+    return p->cpu.eax;
+}
+
+static void test_simd_shifts(void) {
+    // Regression test for libpng MMX psrlq/psllq with qword memory count and Torque psraw mm, mm
+    uint64_t val = 0x0123456789ABCDEFULL;
+    uint64_t cnt = 24ULL;
+    simd_psrlq(&val, simd_shift_count(&cnt), 8);
+    CHECK(val == 0x0000000123456789ULL, "simd_psrlq mem count 24");
+
+    simd_psllq(&val, simd_shift_count(&cnt), 8);
+    CHECK(val == 0x0123456789000000ULL, "simd_psllq mem count 24");
+
+    uint64_t big_cnt = 99ULL;
+    simd_psrlq(&val, simd_shift_count(&big_cnt), 8);
+    CHECK(val == 0ULL, "simd_psrlq clamp >=64");
+
+    int16_t words[4] = { -16, 32, -100, 1024 };
+    uint64_t sc = 2ULL;
+    simd_psraw(words, simd_shift_count(&sc), 8);
+    CHECK(words[0] == -4 && words[1] == 8 && words[2] == -25 && words[3] == 256,
+          "simd_psraw reg count 2");
+}
+
+static void test_heap(WWProcess* p) {
+    uint32_t a = ww_heap_alloc(p, 128, true);
+    CHECK(a >= WW_HEAP_START && a < WW_HEAP_LIMIT, "heap alloc 128");
+    CHECK(ww_heap_size(p, a) >= 128, "heap size >= 128");
+    memset(p->cpu.mem + a, 0x5A, 128);
+
+    uint32_t b = ww_heap_realloc(p, a, 512, true);
+    CHECK(b >= WW_HEAP_START, "heap realloc 512");
+    CHECK(p->cpu.mem[b] == 0x5A && p->cpu.mem[b + 127] == 0x5A, "heap realloc preserved bytes");
+    CHECK(p->cpu.mem[b + 128] == 0x00 && p->cpu.mem[b + 511] == 0x00, "heap realloc zeroed tail");
+    CHECK(ww_heap_free(p, b), "heap free");
+}
+
+static void test_win32_and_unicows_abi(WWProcess* p) {
+    uint32_t delta = 999;
+
+    // 1. unicows!GetStringTypeW MUST pop 4 args (16 bytes) -- regression test for WW2 boot crash
+    uint32_t src_va = ww_heap_alloc(p, 32, true);
+    uint32_t dst_va = ww_heap_alloc(p, 32, true);
+    mem_wr16(p->cpu.mem, src_va + 0, 'A');
+    mem_wr16(p->cpu.mem, src_va + 2, '9');
+    mem_wr16(p->cpu.mem, src_va + 4, ' ');
+    uint32_t gst_args[4] = { 1u /* CT_CTYPE1 */, src_va, 3u, dst_va };
+    uint32_t ok = call_stdcall_thunk(p, "unicows.dll", "GetStringTypeW", gst_args, 4, &delta);
+    CHECK(ok == 1u && delta == 0u, "unicows!GetStringTypeW 4-arg stdcall stack balance");
+    CHECK((mem_rd16(p->cpu.mem, dst_va + 0) & 0x0001u) != 0, "GetStringTypeW 'A' is C1_UPPER");
+    CHECK((mem_rd16(p->cpu.mem, dst_va + 2) & 0x0004u) != 0, "GetStringTypeW '9' is C1_DIGIT");
+    CHECK((mem_rd16(p->cpu.mem, dst_va + 4) & 0x0008u) != 0, "GetStringTypeW ' ' is C1_SPACE");
+
+    // 2. FlsAlloc / FlsSetValue / FlsGetValue / FlsFree real slot persistence
+    uint32_t fls_alloc_arg[1] = { 0u };
+    uint32_t slot = call_stdcall_thunk(p, "KERNEL32.DLL", "FlsAlloc", fls_alloc_arg, 1, &delta);
+    CHECK(slot != 0xFFFFFFFFu && delta == 0u, "FlsAlloc valid slot");
+    uint32_t fls_set_args[2] = { slot, 0xCAFEBABEu };
+    ok = call_stdcall_thunk(p, "KERNEL32.DLL", "FlsSetValue", fls_set_args, 2, &delta);
+    CHECK(ok == 1u && delta == 0u, "FlsSetValue");
+    uint32_t fls_get_args[1] = { slot };
+    uint32_t got = call_stdcall_thunk(p, "KERNEL32.DLL", "FlsGetValue", fls_get_args, 1, &delta);
+    CHECK(got == 0xCAFEBABEu && delta == 0u, "FlsGetValue roundtrip");
+    ok = call_stdcall_thunk(p, "KERNEL32.DLL", "FlsFree", fls_get_args, 1, &delta);
+    CHECK(ok == 1u && delta == 0u, "FlsFree");
+
+    // 3. Real semaphore counting (CreateSemaphoreW / ReleaseSemaphore / WaitForSingleObject)
+    uint32_t sem_args[4] = { 0u, 0u, 4u, 0u };
+    uint32_t hsem = call_stdcall_thunk(p, "unicows.dll", "CreateSemaphoreW", sem_args, 4, &delta);
+    CHECK(hsem != 0u && delta == 0u, "CreateSemaphoreW");
+    uint32_t prev_va = ww_heap_alloc(p, 8, true);
+    uint32_t rel_args[3] = { hsem, 2u, prev_va };
+    ok = call_stdcall_thunk(p, "KERNEL32.DLL", "ReleaseSemaphore", rel_args, 3, &delta);
+    CHECK(ok == 1u && mem_rd32(p->cpu.mem, prev_va) == 0u && delta == 0u, "ReleaseSemaphore");
+    uint32_t wait_args[2] = { hsem, 0u };
+    uint32_t w1 = call_stdcall_thunk(p, "KERNEL32.DLL", "WaitForSingleObject", wait_args, 2, &delta);
+    uint32_t w2 = call_stdcall_thunk(p, "KERNEL32.DLL", "WaitForSingleObject", wait_args, 2, &delta);
+    uint32_t w3 = call_stdcall_thunk(p, "KERNEL32.DLL", "WaitForSingleObject", wait_args, 2, &delta);
+    CHECK(w1 == 0u && w2 == 0u && w3 == 0x00000102u /* WAIT_TIMEOUT */, "Semaphore count 2->1->0->TIMEOUT");
+
+    // 4. Noreturn API unwind via ExitProcess -> longjmp
+    p->exit_jb_valid = true;
+    p->exited = false;
+    p->exit_code = -1;
+    if (setjmp(p->exit_jb) == 0) {
+        uint32_t ep_args[1] = { 42u };
+        call_stdcall_thunk(p, "KERNEL32.DLL", "ExitProcess", ep_args, 1, &delta);
+        CHECK(false, "ExitProcess must never return");
+    }
+    p->exit_jb_valid = false;
+    CHECK(p->exited && p->exit_code == 42, "ExitProcess unwound cleanly via longjmp with rc=42");
+    p->exited = false;
+}
+
+static void test_gl_and_al_abi(WWProcess* p) {
+    uint32_t delta = 999;
+
+    // 1. OpenGL _glOrtho@48 (decorated stdcall name + 6x 64-bit GLdouble = 12 stack slots)
+    double vals[6] = { 0.0, 1024.0, 768.0, 0.0, -1.0, 1.0 };
+    uint32_t args[12];
+    memcpy(args, vals, sizeof(vals));
+    call_stdcall_thunk(p, "opengl2d3d.dll", "_glOrtho@48", args, 12, &delta);
+    CHECK(delta == 0u, "opengl2d3d!_glOrtho@48 popped exactly 48 bytes");
+
+    // 2. OpenAL __cdecl (caller cleans stack: delta must be -8 for 2 args!)
+    uint32_t buf_va = ww_heap_alloc(p, 16, true);
+    uint32_t al_va = ww_register_thunk(p, "OpenAL32.dll", "alGenBuffers");
+    uint32_t esp0 = p->cpu.esp;
+    push_u32(p, buf_va);
+    push_u32(p, 2u);
+    push_u32(p, 0x00401234u);
+    recomp_import_call(&p->cpu, al_va, "OpenAL32.dll", "alGenBuffers");
+    CHECK(p->cpu.esp == esp0 - 8u, "OpenAL32!alGenBuffers is __cdecl (ret leaves args on stack)");
+    p->cpu.esp = esp0;
+    uint32_t b0 = mem_rd32(p->cpu.mem, buf_va);
+    uint32_t b1 = mem_rd32(p->cpu.mem, buf_va + 4);
+    CHECK(b0 > 0 && b1 > 0 && b0 != b1, "alGenBuffers allocated 2 distinct buffer IDs");
+}
+
+static void test_hooks_gate(WWProcess* p) {
+    // Synthesize minimal Torque GuiCanvas at 0x008f3a08 to verify strict PlayGui gating
+    uint32_t canvas_va = ww_heap_alloc(p, 0x190, true);
+    uint32_t list_va   = ww_heap_alloc(p, 32, true);
+    uint32_t root_va   = ww_heap_alloc(p, 0xC0, true);
+    uint32_t modal_va  = ww_heap_alloc(p, 0xC0, true);
+    uint32_t name_menu = ww_heap_alloc(p, 32, true);
+    uint32_t name_play = ww_heap_alloc(p, 32, true);
+    uint32_t name_dlg  = ww_heap_alloc(p, 32, true);
+    memcpy(p->cpu.mem + name_menu, "MainMenuGui", 12);
+    memcpy(p->cpu.mem + name_play, "PlayGui", 8);
+    memcpy(p->cpu.mem + name_dlg,  "GameMenuGui", 12);
+
+    // Protect 0x008f3000..0x008f4000 and 0x008ec000..0x008ed000 for test globals
+    ww_guest_protect_rw(p, 0x008f3000u, 0x1000u);
+    ww_guest_protect_rw(p, 0x008ec000u, 0x1000u);
+    mem_wr32(p->cpu.mem, 0x008f3a08u, canvas_va);
+    mem_wr32(p->cpu.mem, canvas_va + 0x40u, list_va);
+    mem_wr32(p->cpu.mem, list_va + 0u, root_va);
+    mem_wr32(p->cpu.mem, list_va + 4u, modal_va);
+
+    // Case 1: MainMenuGui -> IN_GAME must be FALSE
+    mem_wr32(p->cpu.mem, canvas_va + 0x38u, 1u);
+    mem_wr32(p->cpu.mem, root_va + 0x08u, name_menu);
+    ww2_hooks_tick(p);
+    CHECK((ww_get_ui_state(p) & WW_STATE_IN_GAME) == 0u, "MainMenuGui must NOT enable touch controls");
+
+    // Case 2: PlayGui alone -> IN_GAME must be TRUE
+    mem_wr32(p->cpu.mem, root_va + 0x08u, name_play);
+    ww2_hooks_tick(p);
+    CHECK((ww_get_ui_state(p) & WW_STATE_IN_GAME) != 0u, "PlayGui alone must enable touch controls");
+
+    // Case 3: PlayGui + GameMenuGui modal -> IN_GAME must be FALSE
+    mem_wr32(p->cpu.mem, canvas_va + 0x38u, 2u);
+    mem_wr32(p->cpu.mem, modal_va + 0x08u, name_dlg);
+    ww2_hooks_tick(p);
+    CHECK((ww_get_ui_state(p) & WW_STATE_IN_GAME) == 0u, "Pause menu modal must hide touch controls");
+
+    // Case 4: PlayGui + analog compass pad -> writes MoveManager floats
+    mem_wr32(p->cpu.mem, canvas_va + 0x38u, 1u);
+    ww_set_camera_pad_vec(p, 500, -1000);
+    ww2_hooks_tick(p);
+    CHECK(fabsf(mem_rd_f32(p->cpu.mem, 0x008ec3d8u) - 1.0f) < 1e-4f, "Analog pad Y=-1000 -> mvForwardAction=1.0");
+    CHECK(fabsf(mem_rd_f32(p->cpu.mem, 0x008ec3ecu) - 0.5f) < 1e-4f, "Analog pad X=+500 -> mvRightAction=0.5");
+
+    // Release pad -> zeroes floats
+    ww_set_camera_pad_vec(p, 0, 0);
+    ww2_hooks_tick(p);
+    CHECK(mem_rd_f32(p->cpu.mem, 0x008ec3d8u) == 0.0f && mem_rd_f32(p->cpu.mem, 0x008ec3ecu) == 0.0f,
+          "Releasing analog pad zeroes MoveManager floats");
+}
+
+int main(void) {
+    test_simd_shifts();
+
+    uint8_t* arena = (uint8_t*)mmap(NULL, 0x100000000ULL, PROT_NONE,
+                                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    CHECK(arena != MAP_FAILED, "mmap 4GB arena");
+
+    WWProcess* p = (WWProcess*)calloc(1, sizeof(WWProcess));
+    CHECK(p != NULL, "alloc WWProcess");
+    const char* tmp = getenv("TMPDIR");
+    if (!tmp || !tmp[0]) tmp = "/tmp";
+    char save_dir[256];
+    snprintf(save_dir, sizeof(save_dir), "%s/ww2_shim_saves", tmp);
+    mkdir(save_dir, 0755);
+    CHECK(ww_process_init(p, arena, tmp, save_dir, NULL), "ww_process_init");
+    p->headless_fast = true;
+
+    test_heap(p);
+    test_win32_and_unicows_abi(p);
+    test_gl_and_al_abi(p);
+    test_hooks_gate(p);
+
+    ww_process_shutdown(p);
+    free(p);
+    munmap(arena, 0x100000000ULL);
+    printf("[SHIM PASS] All %d assertions passed!\n", g_pass);
+    return 0;
+}

@@ -14,21 +14,12 @@
 
 #ifdef WW_ANDROID_APP
 #include <android/log.h>
-#define W32_LOG(...) __android_log_print(ANDROID_LOG_INFO, "WWWin32", __VA_ARGS__)
+#define W32_LOG(...) __android_log_print(ANDROID_LOG_INFO, "WW2Win32", __VA_ARGS__)
 #else
 #define W32_LOG(...) ((void)0)
 #endif
 
 static pthread_mutex_t g_msg_lock = PTHREAD_MUTEX_INITIALIZER;
-
-uint32_t arg_u32(CpuContext* c, uint32_t idx) {
-    return mem_rd32(c->mem, c->esp + 4u + idx * 4u);
-}
-
-void ret_stdcall(CpuContext* c, uint32_t nargs, uint32_t ret_val) {
-    c->eax = ret_val;
-    c->esp += 4u + nargs * 4u;
-}
 
 void read_cstr(CpuContext* c, uint32_t va, char* out, size_t cap) {
     size_t i = 0;
@@ -37,6 +28,18 @@ void read_cstr(CpuContext* c, uint32_t va, char* out, size_t cap) {
             uint8_t b = mem_rd8(c->mem, va + (uint32_t)i);
             if (!b) break;
             out[i++] = (char)b;
+        }
+    }
+    out[i] = '\0';
+}
+
+void read_wstr(CpuContext* c, uint32_t va, char* out, size_t cap) {
+    size_t i = 0;
+    if (va) {
+        while (i + 1 < cap) {
+            uint16_t ch = mem_rd16(c->mem, va + (uint32_t)i * 2u);
+            if (!ch) break;
+            out[i++] = (ch < 0x80u) ? (char)ch : '?';
         }
     }
     out[i] = '\0';
@@ -53,7 +56,18 @@ uint32_t write_cstr(CpuContext* c, uint32_t va, uint32_t cap, const char* s) {
     return n;
 }
 
-// ---------------- Timing ----------------
+static uint32_t write_wstr(CpuContext* c, uint32_t va, uint32_t cap, const char* s) {
+    if (!va || !cap) return 0;
+    uint32_t n = 0;
+    while (s[n] && n + 1 < cap) {
+        mem_wr16(c->mem, va + n * 2u, (uint8_t)s[n]);
+        n++;
+    }
+    mem_wr16(c->mem, va + n * 2u, 0u);
+    return n;
+}
+
+// ---------------- Timing (Deterministic from Frame 0 in Headless Mode) ----------------
 static uint64_t monotonic_us(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -61,8 +75,9 @@ static uint64_t monotonic_us(void) {
 }
 
 uint64_t ww_now_us(WWProcess* p) {
-    if (p->headless_fast && p->frame_count > 0) {
-        return p->frame_count * 16667ull;
+    if (p->headless_fast) {
+        // Deterministic from frame 0 (no wall-clock leak at startup!)
+        return p->frame_count * 16667ull + p->headless_tick_us;
     }
     uint64_t now = p->paused ? p->pause_start_us : monotonic_us();
     uint64_t rel = (now > p->boot_us + p->paused_us) ? (now - p->boot_us - p->paused_us) : 0;
@@ -84,6 +99,23 @@ void ww_set_paused(WWProcess* p, bool paused) {
         p->paused = false;
     }
     ww2_al_set_paused(p, paused);
+}
+
+void recomp_rdtsc(CpuContext* ctx) {
+    static uint64_t ticks;
+    ticks += 1000ull;
+    ctx->eax = (uint32_t)ticks;
+    ctx->edx = (uint32_t)(ticks >> 32);
+}
+
+// ---------------- Clean Noreturn Unwind (Gate 1) ----------------
+void ww2_exit_unwind(WWProcess* p, int code) {
+    p->exited = true;
+    p->exit_code = code;
+    if (p->exit_jb_valid) {
+        longjmp(p->exit_jb, 1);
+    }
+    exit(code);
 }
 
 // ---------------- Guest Heap (power-of-2 freelist) ----------------
@@ -160,7 +192,19 @@ uint32_t ww_heap_realloc(WWProcess* p, uint32_t ptr, uint32_t bytes, bool zero) 
     return np;
 }
 
-// ---------------- Dynamic Thunks ----------------
+// ---------------- Dynamic Thunks (O(1) Direct Handler Cache) ----------------
+static bool dll_is_gl(const char* dll) {
+    return !strcasecmp(dll, "opengl32") || !strcasecmp(dll, "opengl32.dll") ||
+           !strcasecmp(dll, "glu32") || !strcasecmp(dll, "glu32.dll") ||
+           !strcasecmp(dll, "opengl2d3d") || !strcasecmp(dll, "opengl2d3d.dll") ||
+           !strcasecmp(dll, "glu2d3d") || !strcasecmp(dll, "glu2d3d.dll");
+}
+
+static bool dll_is_al(const char* dll) {
+    return !strcasecmp(dll, "openal32") || !strcasecmp(dll, "openal32.dll") ||
+           !strcasecmp(dll, "wrap_oal") || !strcasecmp(dll, "wrap_oal.dll");
+}
+
 uint32_t ww_register_thunk(WWProcess* p, const char* dll, const char* name) {
     for (uint32_t i = 0; i < p->thunk_count; i++) {
         if (strcasecmp(p->thunks[i].dll, dll) == 0 && strcmp(p->thunks[i].name, name) == 0) {
@@ -169,15 +213,31 @@ uint32_t ww_register_thunk(WWProcess* p, const char* dll, const char* name) {
     }
     if (p->thunk_count >= WW_MAX_THUNKS) return 0;
     uint32_t idx = p->thunk_count++;
-    snprintf(p->thunks[idx].dll, sizeof(p->thunks[idx].dll), "%s", dll);
-    snprintf(p->thunks[idx].name, sizeof(p->thunks[idx].name), "%s", name);
+    WWThunkEntry* e = &p->thunks[idx];
+    snprintf(e->dll, sizeof(e->dll), "%s", dll);
+    snprintf(e->name, sizeof(e->name), "%s", name);
+    e->fn = NULL;
+    e->fallback_arity = 0xFFu;
+    if (dll_is_gl(dll)) {
+        e->fn = ww2_gl_resolve_handler(name, &e->fallback_arity);
+    } else if (dll_is_al(dll)) {
+        e->fn = ww2_al_resolve_handler(name);
+    }
     return WW_THUNK_BASE + idx * 16u;
 }
 
 bool ww_dispatch_external(WWProcess* p, uint32_t va) {
     if (va >= WW_THUNK_BASE && va < WW_THUNK_BASE + p->thunk_count * 16u) {
         uint32_t idx = (va - WW_THUNK_BASE) / 16u;
-        recomp_import_call(&p->cpu, va, p->thunks[idx].dll, p->thunks[idx].name);
+        const WWThunkEntry* e = &p->thunks[idx];
+        if (__builtin_expect(e->fn != NULL, 1)) {
+            // Fast O(1) direct dispatch (zero string compares!)
+            g_ww2_last_dll = e->dll;
+            g_ww2_last_sym = e->name;
+            e->fn(p);
+            return true;
+        }
+        recomp_import_call(&p->cpu, va, e->dll, e->name);
         return true;
     }
     return false;
@@ -233,51 +293,17 @@ void ww_call_guest_stdcall4(WWProcess* p, uint32_t fn_va, uint32_t a0, uint32_t 
 }
 
 void ww_pump_messages(WWProcess* p) {
-    // Apply Android virtual 8-way camera pad directly into Westward's native Camera scroll
-    // flags ([0x00524378] + 0x84..0x87: left, right, up, down) — 100% independent of cursor!
-    uint8_t pad = p->cam_pad_mask;
-    if (pad != 0 || p->cam_pad_prev_active) {
-        uint32_t cam = mem_rd32(p->cpu.mem, 0x00524378u);
-        if (cam >= 0x00400000u && cam < WW_HEAP_LIMIT) {
-            mem_wr8(p->cpu.mem, cam + 0x00000084u, (pad & 1u) ? 1u : 0u);
-            mem_wr8(p->cpu.mem, cam + 0x00000085u, (pad & 2u) ? 1u : 0u);
-            mem_wr8(p->cpu.mem, cam + 0x00000086u, (pad & 4u) ? 1u : 0u);
-            mem_wr8(p->cpu.mem, cam + 0x00000087u, (pad & 8u) ? 1u : 0u);
-        }
-        p->cam_pad_prev_active = (pad != 0);
-    }
     if (!p->wndproc_va) return;
     WWWinMsg m;
     int budget = 32;
     while (budget-- > 0 && ww_peek_msg(p, &m, true)) {
         if (m.msg == 0x0012u) { // WM_QUIT
-            p->quit_requested = true;
-            if (p->app_this_va) mem_wr32(p->cpu.mem, p->app_this_va + 0x24u, 1u);
+            atomic_store(&p->quit_requested, true);
             break;
         }
-        if (m.msg == 0x0201u || m.msg == 0x0204u) {
-            // Sync BoomtownApp mouse coordinates from lParam AND invalidate UIManager's
-            // cached prev_mouse_x (+0x58) so UIPanel::OnMouseMove always hit-tests the
-            // tapped button on this exact frame (even with zero pre-hover or repeated
-            // taps at the exact same pixel!).
-            int32_t mx = (int16_t)(m.lparam & 0xFFFFu);
-            int32_t my = (int16_t)((m.lparam >> 16) & 0xFFFFu);
-            uint32_t app = mem_rd32(p->cpu.mem, 0x00524300u);
-            if (app >= 0x00400000u && app < WW_HEAP_LIMIT) {
-                mem_wr32(p->cpu.mem, app + 0x00000088u, (uint32_t)mx);
-                mem_wr32(p->cpu.mem, app + 0x0000008cu, (uint32_t)my);
-                mem_wr32(p->cpu.mem, app + 0x00000218u, (uint32_t)mx);
-                mem_wr32(p->cpu.mem, app + 0x0000021cu, (uint32_t)my);
-            }
-            uint32_t uimgr = mem_rd32(p->cpu.mem, 0x00524354u);
-            if (uimgr >= 0x00400000u && uimgr < WW_HEAP_LIMIT) {
-                mem_wr32(p->cpu.mem, uimgr + 0x00000058u, 0x7FFFFFFFu);
-            }
-        }
         ww_call_guest_stdcall4(p, p->wndproc_va, m.hwnd, m.msg, m.wparam, m.lparam);
-        // Pace button-down across frame boundaries so a fast touch tap (DOWN + UP
-        // within a single 16 ms frame) always executes at least 1 full game frame
-        // with the button pressed before delivering the matching UP event!
+        // Pace button-down across frame boundaries so instant touch taps (MOVE+DOWN+UP)
+        // execute at least one full game tick with the button pressed before UP arrives.
         if (m.msg == 0x0201u || m.msg == 0x0204u) {
             break;
         }
@@ -289,10 +315,12 @@ static inline uint32_t pack_lparam_xy(int32_t x, int32_t y) {
 }
 
 void ww_inject_mouse_move(WWProcess* p, int32_t gx, int32_t gy, bool touching) {
+    int32_t sw = p->screen_w > 0 ? p->screen_w : WW_SCREEN_W;
+    int32_t sh = p->screen_h > 0 ? p->screen_h : WW_SCREEN_H;
     if (gx < 0) gx = 0;
-    if (gx >= WW_SCREEN_W) gx = WW_SCREEN_W - 1;
+    if (gx >= sw) gx = sw - 1;
     if (gy < 0) gy = 0;
-    if (gy >= WW_SCREEN_H) gy = WW_SCREEN_H - 1;
+    if (gy >= sh) gy = sh - 1;
     p->mouse_x = gx;
     p->mouse_y = gy;
     p->touch_down = touching;
@@ -300,21 +328,25 @@ void ww_inject_mouse_move(WWProcess* p, int32_t gx, int32_t gy, bool touching) {
 }
 
 void ww_inject_mouse_button(WWProcess* p, int btn, bool down, int32_t gx, int32_t gy, bool shift) {
+    int32_t sw = p->screen_w > 0 ? p->screen_w : WW_SCREEN_W;
+    int32_t sh = p->screen_h > 0 ? p->screen_h : WW_SCREEN_H;
     if (gx < 0) gx = 0;
-    if (gx >= WW_SCREEN_W) gx = WW_SCREEN_W - 1;
+    if (gx >= sw) gx = sw - 1;
     if (gy < 0) gy = 0;
-    if (gy >= WW_SCREEN_H) gy = WW_SCREEN_H - 1;
+    if (gy >= sh) gy = sh - 1;
     p->mouse_x = gx;
     p->mouse_y = gy;
     p->touch_down = down;
-    if (shift) p->mouse_buttons |= 0x04u;
-    else p->mouse_buttons &= ~0x04u;
+    if (shift) { p->mouse_buttons |= 0x04u; p->key_state[0x10] = 0x80u; p->shift_down = true; }
+    else       { p->mouse_buttons &= ~0x04u; p->key_state[0x10] = 0u; p->shift_down = false; }
     uint32_t msg = 0;
     if (btn == 1) {
         if (down) p->mouse_buttons |= 0x01u; else p->mouse_buttons &= ~0x01u;
+        p->key_state[0x01] = down ? 0x80u : 0u;
         msg = down ? 0x0201u : 0x0202u;
     } else if (btn == 2) {
         if (down) p->mouse_buttons |= 0x02u; else p->mouse_buttons &= ~0x02u;
+        p->key_state[0x02] = down ? 0x80u : 0u;
         msg = down ? 0x0204u : 0x0205u;
     }
     if (msg) ww_post_msg(p, p->main_hwnd, msg, p->mouse_buttons, pack_lparam_xy(gx, gy));
@@ -325,29 +357,94 @@ void ww_inject_mouse_wheel(WWProcess* p, int32_t delta, int32_t gx, int32_t gy) 
     ww_post_msg(p, p->main_hwnd, 0x020Au, wp, pack_lparam_xy(gx, gy));
 }
 
+static uint32_t vk_to_scancode(uint32_t vk) {
+    switch (vk) {
+        case 0x1Bu: return 0x01u; // ESC
+        case '1': return 0x02u; case '2': return 0x03u; case '3': return 0x04u;
+        case '4': return 0x05u; case '5': return 0x06u; case '6': return 0x07u;
+        case '7': return 0x08u; case '8': return 0x09u; case '9': return 0x0Au;
+        case '0': return 0x0Bu;
+        case 0x08u: return 0x0Eu; // BACK
+        case 0x09u: return 0x0Fu; // TAB
+        case 'Q': return 0x10u; case 'W': return 0x11u; case 'E': return 0x12u;
+        case 'R': return 0x13u; case 'T': return 0x14u; case 'Y': return 0x15u;
+        case 'U': return 0x16u; case 'I': return 0x17u; case 'O': return 0x18u;
+        case 'P': return 0x19u;
+        case 0x0Du: return 0x1Cu; // RETURN
+        case 0x11u: return 0x1Du; // CTRL
+        case 'A': return 0x1Eu; case 'S': return 0x1Fu; case 'D': return 0x20u;
+        case 'F': return 0x21u; case 'G': return 0x22u; case 'H': return 0x23u;
+        case 'J': return 0x24u; case 'K': return 0x25u; case 'L': return 0x26u;
+        case 0x10u: return 0x2Au; // SHIFT
+        case 'Z': return 0x2Cu; case 'X': return 0x2Du; case 'C': return 0x2Eu;
+        case 'V': return 0x2Fu; case 'B': return 0x30u; case 'N': return 0x31u;
+        case 'M': return 0x32u;
+        case 0x20u: return 0x39u; // SPACE
+        case 0x70u: return 0x3Bu; // F1
+        case 0x71u: return 0x3Cu; // F2
+        case 0x72u: return 0x3Du; // F3
+        case 0x73u: return 0x3Eu; // F4
+        case 0x74u: return 0x3Fu; // F5
+        case 0x75u: return 0x40u; // F6
+        case 0x26u: return 0x48u | 0x100u; // UP
+        case 0x25u: return 0x4Bu | 0x100u; // LEFT
+        case 0x27u: return 0x4Du | 0x100u; // RIGHT
+        case 0x28u: return 0x50u | 0x100u; // DOWN
+        default: return 0u;
+    }
+}
+
 void ww_inject_key(WWProcess* p, uint32_t vk, bool down) {
-    if (vk == 0x10u) p->shift_down = down;
-    if (vk == 0x11u) p->ctrl_down = down;
-    ww_post_msg(p, p->main_hwnd, down ? 0x0100u : 0x0101u, vk, down ? 1u : 0xC0000001u);
+    if (vk < 256u) p->key_state[vk] = down ? 0x80u : 0u;
+    if (vk == 0x10u) { p->shift_down = down; if (down) p->mouse_buttons |= 4u; else p->mouse_buttons &= ~4u; }
+    if (vk == 0x11u) { p->ctrl_down = down;  if (down) p->mouse_buttons |= 8u; else p->mouse_buttons &= ~8u; }
+    if (vk == 0x12u) p->alt_down = down;
+    uint32_t sc = vk_to_scancode(vk);
+    uint32_t lp = 1u | ((sc & 0xFFu) << 16) | ((sc & 0x100u) ? (1u << 24) : 0u);
+    if (!down) lp |= 0xC0000000u;
+    ww_post_msg(p, p->main_hwnd, down ? 0x0100u : 0x0101u, vk, lp);
 }
 
 void ww_inject_char(WWProcess* p, uint16_t ch) {
-    ww_post_msg(p, p->main_hwnd, 0x0102u, (uint32_t)ch, 1u);
+    // Torque reads text input from WM_KEYDOWN + ToUnicode (0x600e52), NOT WM_CHAR.
+    // Translate printable ASCII into proper WM_KEYDOWN/WM_KEYUP (+ VK_SHIFT for uppercase).
+    uint32_t vk = 0;
+    bool need_shift = false;
+    if (ch >= 'a' && ch <= 'z') {
+        vk = (uint32_t)('A' + (ch - 'a'));
+    } else if (ch >= 'A' && ch <= 'Z') {
+        vk = (uint32_t)ch;
+        need_shift = true;
+    } else if ((ch >= '0' && ch <= '9') || ch == ' ') {
+        vk = (uint32_t)ch;
+    } else if (ch == '-') {
+        vk = 0xBDu;
+    } else if (ch == '_') {
+        vk = 0xBDu; need_shift = true;
+    } else if (ch == '.') {
+        vk = 0xBEu;
+    } else {
+        ww_post_msg(p, p->main_hwnd, 0x0102u, (uint32_t)ch, 1u);
+        return;
+    }
+    if (need_shift) ww_inject_key(p, 0x10u, true);
+    ww_inject_key(p, vk, true);
+    ww_inject_key(p, vk, false);
+    if (need_shift) ww_inject_key(p, 0x10u, false);
 }
 
-void ww_set_camera_pad(WWProcess* p, uint8_t mask) {
-    if (p) p->cam_pad_mask = mask & 0x0Fu;
+void ww_set_camera_pad_vec(WWProcess* p, int16_t dx, int16_t dy) {
+    if (!p) return;
+    atomic_store(&p->cam_pad_dx, (int)dx);
+    atomic_store(&p->cam_pad_dy, (int)dy);
 }
 
 void ww_request_quit(WWProcess* p) {
-    p->quit_requested = true;
+    atomic_store(&p->quit_requested, true);
     ww_post_msg(p, p->main_hwnd, 0x0012u, 0u, 0u);
 }
 
 // ---------------- Process Init / WWIM Sparse Image Loader / Run ----------------
-/* Exposed so the module-image builder can map its PE images. */
-bool ww_guest_protect_rw(WWProcess* p, uint32_t va, uint32_t size);
-
 static bool protect_rw(uint8_t* arena, uint32_t va, uint32_t size) {
     uint32_t p0 = va & ~4095u;
     uint32_t p1 = (va + size + 4095u) & ~4095u;
@@ -358,21 +455,31 @@ bool ww_guest_protect_rw(WWProcess* p, uint32_t va, uint32_t size) {
     return protect_rw(p->cpu.mem, va, size);
 }
 
-bool ww_process_init(WWProcess* p, uint8_t* arena, const char* assets_dir, const char* save_dir, void* android_asset_mgr) {
+bool ww_process_init(WWProcess* p, uint8_t* arena, const char* assets_dir,
+                     const char* save_dir, void* android_asset_mgr) {
     memset(p, 0, sizeof(*p));
     p->cpu.mem = arena;
     p->cpu.fpu_cw = 0x027Fu;
     p->cpu.teb_self = WW_TEB_VA;
     p->boot_us = monotonic_us();
+    p->fps_window_start_us = p->boot_us;
+    if (getenv("WW_SEED")) p->seed = strtoull(getenv("WW_SEED"), NULL, 0);
+    if (getenv("WW2_TRACE_IMPORTS")) p->trace_imports = true;
+    if (getenv("WW2_TRACE_GL")) p->trace_gl = true;
+    if (getenv("WW2_TRACE_AL")) p->trace_al = true;
+    if (getenv("WW2_TRACE_VFS") || getenv("WW_TRACE_VFS")) p->trace_vfs = true;
     if (assets_dir) snprintf(p->assets_dir, sizeof(p->assets_dir), "%s", assets_dir);
     if (save_dir) snprintf(p->save_dir, sizeof(p->save_dir), "%s", save_dir);
-    strcpy(p->cur_dir, "C:\\Westward");
+    strcpy(p->cur_dir, "C:\\Westward2");
     p->android_asset_mgr = android_asset_mgr;
     p->heap_next = WW_HEAP_START;
     p->main_hwnd = WW_MAIN_HWND;
+    p->screen_w = WW_SCREEN_W;
+    p->screen_h = WW_SCREEN_H;
     p->mouse_x = WW_SCREEN_W / 2;
     p->mouse_y = WW_SCREEN_H / 2;
     p->cursor_visible = true;
+    p->btn_down_paced_frame = UINT64_MAX;
 
     // Commit stack, TEB, heap arena
     if (!protect_rw(arena, WW_STACK_BASE, WW_STACK_SIZE)) return false;
@@ -389,11 +496,11 @@ bool ww_process_init(WWProcess* p, uint8_t* arena, const char* assets_dir, const
     p->cpu.fs0 = 0xFFFFFFFFu;
     p->cpu.esp = WW_STACK_TOP;
 
-    ww_vfs_init(p);
+    if (!ww_vfs_init(p)) return false;
+    ww2_hooks_reset();
     ww_gdi_init(p);
     ww2_gl_init(p);
     ww2_al_init(p);
-    ww_zlib_init(p);
     return true;
 }
 
@@ -405,6 +512,7 @@ bool ww_process_load_image(WWProcess* p, const void* image_data, size_t image_si
         memcpy(&base, b + 4, 4);
         memcpy(&size_of_image, b + 8, 4);
         memcpy(&num_secs, b + 12, 4);
+        (void)size_of_image;
         if (16u + num_secs * 20u > image_size) return false;
         for (uint32_t i = 0; i < num_secs; i++) {
             uint32_t rva, vsize, foff, fsize, chars;
@@ -422,11 +530,8 @@ bool ww_process_load_image(WWProcess* p, const void* image_data, size_t image_si
             memset(p->cpu.mem + va, 0, map_sz);
             if (fsize) memcpy(p->cpu.mem + va, b + foff, fsize);
         }
-        // Also commit small RW guard page for any residual SecuROM counter page 0x00E06000..0x00E09000
-        protect_rw(p->cpu.mem, 0x00E06000u, 0x4000u);
         return true;
     }
-    // Flat fallback
     if (!protect_rw(p->cpu.mem, WW2_EXE_IMAGE_BASE, (uint32_t)image_size)) return false;
     memcpy(p->cpu.mem + WW2_EXE_IMAGE_BASE, b, image_size);
     return true;
@@ -458,7 +563,6 @@ void ww_process_shutdown(WWProcess* p) {
             p->finds[i].used = false;
         }
     }
-    ww_zlib_shutdown(p);
     ww2_al_shutdown(p);
     ww2_gl_shutdown(p);
     ww_gdi_shutdown(p);
@@ -485,11 +589,18 @@ WWFileHandle* get_file(WWProcess* p, uint32_t h) {
     return fh->used ? fh : NULL;
 }
 
-static void fill_find_data(CpuContext* c, uint32_t fd_va, const char* name, bool is_dir, uint32_t sz) {
+static void fill_find_data_a(CpuContext* c, uint32_t fd_va, const char* name, bool is_dir, uint32_t sz) {
     memset(c->mem + fd_va, 0, 320);
-    mem_wr32(c->mem, fd_va + 0u, is_dir ? 0x10u : 0x80u); // FILE_ATTRIBUTE_DIRECTORY / NORMAL
-    mem_wr32(c->mem, fd_va + 32u, sz);                    // nFileSizeLow
-    write_cstr(c, fd_va + 44u, 260u, name);               // cFileName
+    mem_wr32(c->mem, fd_va + 0u, is_dir ? 0x10u : 0x80u);
+    mem_wr32(c->mem, fd_va + 32u, sz);
+    write_cstr(c, fd_va + 44u, 260u, name);
+}
+
+static void fill_find_data_w(CpuContext* c, uint32_t fd_va, const char* name, bool is_dir, uint32_t sz) {
+    memset(c->mem + fd_va, 0, 592);
+    mem_wr32(c->mem, fd_va + 0u, is_dir ? 0x10u : 0x80u);
+    mem_wr32(c->mem, fd_va + 32u, sz);
+    write_wstr(c, fd_va + 44u, 260u, name);
 }
 
 static void unix_time_to_filetime(time_t t, uint32_t* out_lo, uint32_t* out_hi) {
@@ -498,13 +609,31 @@ static void unix_time_to_filetime(time_t t, uint32_t* out_lo, uint32_t* out_hi) 
     *out_hi = (uint32_t)(ft >> 32);
 }
 
+static time_t current_unix_time(WWProcess* p) {
+    if (p->headless_fast) {
+        // Fixed retail build timestamp (2008-05-02 00:00:00 UTC) + deterministic seed + virtual sec
+        return (time_t)(1209686400ull + p->seed + (ww_now_us(p) / 1000000ull));
+    }
+    return time(NULL);
+}
+
 // ---------------- Win32 Import Dispatch ----------------
 bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
     CpuContext* c = &p->cpu;
     if (!dll || !sym) return false;
 
-    // ======== KERNEL32.DLL ========
-    if (strcasecmp(dll, "KERNEL32.DLL") == 0) {
+    // ======== mscoree.dll (CRT exit probe) ========
+    if (strcasecmp(dll, "mscoree.dll") == 0 || strcasecmp(dll, "mscoree") == 0) {
+        if (!strcmp(sym, "CorExitProcess")) {
+            ww2_exit_unwind(p, (int)arg_u32(c, 0));
+            return true;
+        }
+    }
+
+    // ======== KERNEL32.DLL & unicows.dll (Unified Canonical A/W Implementations) ========
+    if (strcasecmp(dll, "KERNEL32.DLL") == 0 || strcasecmp(dll, "KERNEL32") == 0 ||
+        strcasecmp(dll, "unicows.dll") == 0 || strcasecmp(dll, "unicows") == 0) {
+
         if (!strcmp(sym, "GetProcessHeap")) { ret_stdcall(c, 0, 0x00010001u); return true; }
         if (!strcmp(sym, "HeapCreate")) { ret_stdcall(c, 3, 0x00010002u); return true; }
         if (!strcmp(sym, "HeapDestroy")) { ret_stdcall(c, 1, 1u); return true; }
@@ -515,8 +644,7 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
         }
         if (!strcmp(sym, "HeapReAlloc")) {
             uint32_t flags = arg_u32(c, 1), ptr = arg_u32(c, 2), bytes = arg_u32(c, 3);
-            if (flags & 0x10u) {
-                // HEAP_REALLOC_IN_PLACE_ONLY: only succeed if it fits in current bucket
+            if (flags & 0x10u) { // HEAP_REALLOC_IN_PLACE_ONLY
                 uint32_t hdr_va = ptr - 16u;
                 if (ptr >= WW_HEAP_START + 16u && ptr < WW_HEAP_LIMIT &&
                     mem_rd32(c->mem, hdr_va + 8u) == 0x57574850u) {
@@ -548,7 +676,6 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             if (addr && addr >= WW_HEAP_START && addr < WW_HEAP_LIMIT) {
                 ret_stdcall(c, 4, addr);
             } else {
-                // 64KB-aligned allocation (MSVC CRT SBH expects 64KB VirtualAlloc alignment)
                 uint32_t aligned = (p->heap_next + 0xFFFFu) & ~0xFFFFu;
                 uint32_t alloc_sz = ((sz ? sz : 4096u) + 0xFFFFu) & ~0xFFFFu;
                 if (aligned + alloc_sz <= WW_HEAP_LIMIT) {
@@ -568,25 +695,22 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             return true;
         }
 
-        // File I/O
-        if (!strcmp(sym, "CreateFileA")) {
+        // File I/O (A & W)
+        if (!strcmp(sym, "CreateFileA") || !strcmp(sym, "CreateFileW")) {
             char path[512];
-            read_cstr(c, arg_u32(c, 0), path, sizeof(path));
+            if (!strcmp(sym, "CreateFileW")) read_wstr(c, arg_u32(c, 0), path, sizeof(path));
+            else read_cstr(c, arg_u32(c, 0), path, sizeof(path));
             uint32_t access = arg_u32(c, 1), disp = arg_u32(c, 4);
             bool write = (access & 0x40000000u) != 0 || disp == 1u || disp == 2u || disp == 4u || disp == 5u;
-            FILE* fp = NULL;
-            if (write) {
-                fp = ww_vfs_open_write(p, path, disp == 2u || disp == 5u, false);
-            } else {
-                fp = ww_vfs_open_read(p, path, NULL);
-            }
+            FILE* fp = write
+                ? ww_vfs_open_write(p, path, disp == 2u || disp == 5u, false)
+                : ww_vfs_open_read(p, path, NULL);
             if (!fp) {
                 c->last_error = 2u; // ERROR_FILE_NOT_FOUND
                 ret_stdcall(c, 7, 0xFFFFFFFFu);
                 return true;
             }
-            uint32_t h = alloc_file(p, fp, path, write);
-            ret_stdcall(c, 7, h);
+            ret_stdcall(c, 7, alloc_file(p, fp, path, write));
             return true;
         }
         if (!strcmp(sym, "ReadFile")) {
@@ -600,7 +724,7 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
         }
         if (!strcmp(sym, "WriteFile")) {
             uint32_t h = arg_u32(c, 0), buf_va = arg_u32(c, 1), nbytes = arg_u32(c, 2), out_va = arg_u32(c, 3);
-            if (h == 0xFFFFFFF5u || h == 0xFFFFFFF4u) { // stdout / stderr
+            if (h == 0xFFFFFFF5u || h == 0xFFFFFFF4u) {
                 if (nbytes) fwrite(c->mem + buf_va, 1, nbytes, stderr);
                 if (out_va) mem_wr32(c->mem, out_va, nbytes);
                 ret_stdcall(c, 5, 1u);
@@ -659,15 +783,16 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
         }
         if (!strcmp(sym, "GetFileType")) {
             uint32_t h = arg_u32(c, 0);
-            if (h == 0xFFFFFFF6u || h == 0xFFFFFFF5u || h == 0xFFFFFFF4u) ret_stdcall(c, 1, 2u); // FILE_TYPE_CHAR
-            else ret_stdcall(c, 1, 1u); // FILE_TYPE_DISK
+            if (h == 0xFFFFFFF6u || h == 0xFFFFFFF5u || h == 0xFFFFFFF4u) ret_stdcall(c, 1, 2u);
+            else ret_stdcall(c, 1, 1u);
             return true;
         }
-        if (!strcmp(sym, "GetFileAttributesA")) {
+        if (!strcmp(sym, "GetFileAttributesA") || !strcmp(sym, "GetFileAttributesW")) {
             char path[512];
-            read_cstr(c, arg_u32(c, 0), path, sizeof(path));
+            if (!strcmp(sym, "GetFileAttributesW")) read_wstr(c, arg_u32(c, 0), path, sizeof(path));
+            else read_cstr(c, arg_u32(c, 0), path, sizeof(path));
             bool is_dir = false;
-            if (!ww_vfs_exists(p, path, &is_dir)) {
+            if (!path[0] || !ww_vfs_exists(p, path, &is_dir)) {
                 c->last_error = 2u;
                 ret_stdcall(c, 1, 0xFFFFFFFFu);
             } else {
@@ -675,36 +800,54 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             }
             return true;
         }
-        if (!strcmp(sym, "SetFileAttributesA")) { ret_stdcall(c, 2, 1u); return true; }
-        if (!strcmp(sym, "CreateDirectoryA")) {
+        if (!strcmp(sym, "SetFileAttributesA") || !strcmp(sym, "SetFileAttributesW")) {
+            ret_stdcall(c, 2, 1u);
+            return true;
+        }
+        if (!strcmp(sym, "CreateDirectoryA") || !strcmp(sym, "CreateDirectoryW")) {
             char path[512];
-            read_cstr(c, arg_u32(c, 0), path, sizeof(path));
+            if (!strcmp(sym, "CreateDirectoryW")) read_wstr(c, arg_u32(c, 0), path, sizeof(path));
+            else read_cstr(c, arg_u32(c, 0), path, sizeof(path));
             ret_stdcall(c, 2, ww_vfs_mkdir(p, path) ? 1u : 0u);
             return true;
         }
-        if (!strcmp(sym, "RemoveDirectoryA") || !strcmp(sym, "DeleteFileA")) {
+        if (!strcmp(sym, "RemoveDirectoryA") || !strcmp(sym, "RemoveDirectoryW") ||
+            !strcmp(sym, "DeleteFileA") || !strcmp(sym, "DeleteFileW")) {
             char path[512];
-            read_cstr(c, arg_u32(c, 0), path, sizeof(path));
+            if (sym[strlen(sym) - 1] == 'W') read_wstr(c, arg_u32(c, 0), path, sizeof(path));
+            else read_cstr(c, arg_u32(c, 0), path, sizeof(path));
             ret_stdcall(c, 1, ww_vfs_delete(p, path) ? 1u : 0u);
             return true;
         }
-        if (!strcmp(sym, "MoveFileA")) {
+        if (!strcmp(sym, "MoveFileA") || !strcmp(sym, "MoveFileW")) {
             char s1[512], s2[512];
-            read_cstr(c, arg_u32(c, 0), s1, sizeof(s1));
-            read_cstr(c, arg_u32(c, 1), s2, sizeof(s2));
+            if (sym[strlen(sym) - 1] == 'W') {
+                read_wstr(c, arg_u32(c, 0), s1, sizeof(s1));
+                read_wstr(c, arg_u32(c, 1), s2, sizeof(s2));
+            } else {
+                read_cstr(c, arg_u32(c, 0), s1, sizeof(s1));
+                read_cstr(c, arg_u32(c, 1), s2, sizeof(s2));
+            }
             ret_stdcall(c, 2, ww_vfs_move(p, s1, s2) ? 1u : 0u);
             return true;
         }
-        if (!strcmp(sym, "CopyFileA")) {
+        if (!strcmp(sym, "CopyFileA") || !strcmp(sym, "CopyFileW")) {
             char s1[512], s2[512];
-            read_cstr(c, arg_u32(c, 0), s1, sizeof(s1));
-            read_cstr(c, arg_u32(c, 1), s2, sizeof(s2));
+            if (sym[strlen(sym) - 1] == 'W') {
+                read_wstr(c, arg_u32(c, 0), s1, sizeof(s1));
+                read_wstr(c, arg_u32(c, 1), s2, sizeof(s2));
+            } else {
+                read_cstr(c, arg_u32(c, 0), s1, sizeof(s1));
+                read_cstr(c, arg_u32(c, 1), s2, sizeof(s2));
+            }
             ret_stdcall(c, 3, ww_vfs_copy(p, s1, s2) ? 1u : 0u);
             return true;
         }
-        if (!strcmp(sym, "FindFirstFileA")) {
+        if (!strcmp(sym, "FindFirstFileA") || !strcmp(sym, "FindFirstFileW")) {
+            bool wide = !strcmp(sym, "FindFirstFileW");
             char full[512];
-            read_cstr(c, arg_u32(c, 0), full, sizeof(full));
+            if (wide) read_wstr(c, arg_u32(c, 0), full, sizeof(full));
+            else read_cstr(c, arg_u32(c, 0), full, sizeof(full));
             uint32_t fd_va = arg_u32(c, 1);
             char dir[512], pat[256];
             char* sep = strrchr(full, '\\');
@@ -726,18 +869,27 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             if (slot < 0) { ret_stdcall(c, 2, 0xFFFFFFFFu); return true; }
             WWFindHandle* fh = &p->finds[slot];
             memset(fh, 0, sizeof(*fh));
+            if (p->trace_vfs) {
+                fprintf(stderr, "[VFS] %s('%s') -> dir='%s' pat='%s'\n", sym, full, dir, pat);
+            }
             if (!ww_vfs_list_dir(p, dir, pat, fh) || fh->count == 0) {
+                if (p->trace_vfs) fprintf(stderr, "[VFS]   -> NOT_FOUND\n");
                 c->last_error = 2u;
                 ret_stdcall(c, 2, 0xFFFFFFFFu);
                 return true;
             }
+            if (p->trace_vfs) fprintf(stderr, "[VFS]   -> found %zu (first='%s' dir=%d)\n", fh->count, fh->names[0], fh->is_dirs[0]);
             fh->used = true;
             fh->pos = 1;
-            if (fd_va) fill_find_data(c, fd_va, fh->names[0], fh->is_dirs[0], fh->sizes[0]);
+            if (fd_va) {
+                if (wide) fill_find_data_w(c, fd_va, fh->names[0], fh->is_dirs[0], fh->sizes[0]);
+                else fill_find_data_a(c, fd_va, fh->names[0], fh->is_dirs[0], fh->sizes[0]);
+            }
             ret_stdcall(c, 2, 0x00050000u + (uint32_t)slot);
             return true;
         }
-        if (!strcmp(sym, "FindNextFileA")) {
+        if (!strcmp(sym, "FindNextFileA") || !strcmp(sym, "FindNextFileW")) {
+            bool wide = !strcmp(sym, "FindNextFileW");
             uint32_t h = arg_u32(c, 0), fd_va = arg_u32(c, 1);
             if (h <= 0x00050000u || h >= 0x00050000u + WW_MAX_FINDS) { ret_stdcall(c, 2, 0u); return true; }
             WWFindHandle* fh = &p->finds[h - 0x00050000u];
@@ -747,7 +899,10 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
                 return true;
             }
             size_t idx = fh->pos++;
-            if (fd_va) fill_find_data(c, fd_va, fh->names[idx], fh->is_dirs[idx], fh->sizes[idx]);
+            if (fd_va) {
+                if (wide) fill_find_data_w(c, fd_va, fh->names[idx], fh->is_dirs[idx], fh->sizes[idx]);
+                else fill_find_data_a(c, fd_va, fh->names[idx], fh->is_dirs[idx], fh->sizes[idx]);
+            }
             ret_stdcall(c, 2, 1u);
             return true;
         }
@@ -764,14 +919,28 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             ret_stdcall(c, 1, 1u);
             return true;
         }
-        if (!strcmp(sym, "GetCurrentDirectoryA")) {
+        if (!strcmp(sym, "GetCurrentDirectoryA") || !strcmp(sym, "GetCurrentDirectoryW")) {
             uint32_t cap = arg_u32(c, 0), buf_va = arg_u32(c, 1);
-            ret_stdcall(c, 2, write_cstr(c, buf_va, cap, p->cur_dir));
+            uint32_t len = (uint32_t)strlen(p->cur_dir);
+            if (!buf_va || cap <= len) { ret_stdcall(c, 2, len + 1u); return true; }
+            uint32_t wrote = !strcmp(sym, "GetCurrentDirectoryW")
+                ? write_wstr(c, buf_va, cap, p->cur_dir)
+                : write_cstr(c, buf_va, cap, p->cur_dir);
+            ret_stdcall(c, 2, wrote);
             return true;
         }
-        if (!strcmp(sym, "SetCurrentDirectoryA")) {
-            read_cstr(c, arg_u32(c, 0), p->cur_dir, sizeof(p->cur_dir));
-            ret_stdcall(c, 1, 1u);
+        if (!strcmp(sym, "SetCurrentDirectoryA") || !strcmp(sym, "SetCurrentDirectoryW")) {
+            char tmp[512];
+            if (!strcmp(sym, "SetCurrentDirectoryW")) read_wstr(c, arg_u32(c, 0), tmp, sizeof(tmp));
+            else read_cstr(c, arg_u32(c, 0), tmp, sizeof(tmp));
+            bool is_dir = false;
+            if (tmp[0] && ww_vfs_exists(p, tmp, &is_dir) && is_dir) {
+                snprintf(p->cur_dir, sizeof(p->cur_dir), "%s", tmp);
+                ret_stdcall(c, 1, 1u);
+            } else {
+                c->last_error = 267u; // ERROR_DIRECTORY
+                ret_stdcall(c, 1, 0u);
+            }
             return true;
         }
 
@@ -791,14 +960,18 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
         }
         if (!strcmp(sym, "Sleep")) {
             uint32_t ms = arg_u32(c, 0);
-            if (!p->headless_fast && ms > 0 && ms < 250) usleep(ms * 1000u);
+            if (p->headless_fast) {
+                p->headless_tick_us += (uint64_t)(ms > 0 ? ms : 1u) * 1000ull;
+            } else if (ms > 0 && ms < 250) {
+                usleep(ms * 1000u);
+            }
             ret_stdcall(c, 1, 0u);
             return true;
         }
         if (!strcmp(sym, "GetSystemTimeAsFileTime")) {
             uint32_t ft_va = arg_u32(c, 0);
             uint32_t lo, hi;
-            unix_time_to_filetime(time(NULL), &lo, &hi);
+            unix_time_to_filetime(current_unix_time(p), &lo, &hi);
             if (ft_va) { mem_wr32(c->mem, ft_va, lo); mem_wr32(c->mem, ft_va + 4u, hi); }
             ret_stdcall(c, 1, 0u);
             return true;
@@ -816,9 +989,11 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             uint32_t src = arg_u32(c, 0), dst = arg_u32(c, 1);
             if (dst) {
                 uint64_t ft = src ? mem_rd64(c->mem, src) : 0;
-                time_t t = (ft > 116444736000000000ull) ? (time_t)((ft - 116444736000000000ull) / 10000000ull) : time(NULL);
+                time_t t = (ft > 116444736000000000ull)
+                    ? (time_t)((ft - 116444736000000000ull) / 10000000ull)
+                    : current_unix_time(p);
                 struct tm tm_v;
-                localtime_r(&t, &tm_v);
+                gmtime_r(&t, &tm_v);
                 mem_wr16(c->mem, dst + 0u, (uint16_t)(tm_v.tm_year + 1900));
                 mem_wr16(c->mem, dst + 2u, (uint16_t)(tm_v.tm_mon + 1));
                 mem_wr16(c->mem, dst + 4u, (uint16_t)tm_v.tm_wday);
@@ -838,12 +1013,14 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             return true;
         }
 
-        // Sync, Threads & Events (Cooperative Single-Thread Model!)
+        // Sync, Threads & Events
         if (!strcmp(sym, "InitializeCriticalSection") || !strcmp(sym, "EnterCriticalSection") ||
             !strcmp(sym, "LeaveCriticalSection") || !strcmp(sym, "DeleteCriticalSection")) {
             ret_stdcall(c, 1, 0u);
             return true;
         }
+        if (!strcmp(sym, "InitializeCriticalSectionAndSpinCount")) { ret_stdcall(c, 2, 1u); return true; }
+        if (!strcmp(sym, "TryEnterCriticalSection")) { ret_stdcall(c, 1, 1u); return true; }
         if (!strcmp(sym, "InterlockedIncrement")) {
             uint32_t va = arg_u32(c, 0);
             uint32_t v = mem_rd32(c->mem, va) + 1u;
@@ -865,7 +1042,7 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             ret_stdcall(c, 2, ov);
             return true;
         }
-        if (!strcmp(sym, "CreateEventA")) {
+        if (!strcmp(sym, "CreateEventA") || !strcmp(sym, "CreateEventW")) {
             int slot = -1;
             for (int i = 1; i < WW_MAX_EVENTS; i++) {
                 if (!p->events[i].used) { slot = i; break; }
@@ -886,23 +1063,58 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             return true;
         }
         if (!strcmp(sym, "WaitForSingleObject")) {
+            uint32_t h = arg_u32(c, 0), ms = arg_u32(c, 1);
+            if (h > 0x00060000u && h < 0x00060000u + WW_MAX_EVENTS) {
+                WWEventObj* ev = &p->events[h - 0x00060000u];
+                if (ev->used && ev->is_semaphore) {
+                    if (ev->sem_count > 0) {
+                        ev->sem_count--;
+                        ret_stdcall(c, 2, 0u); // WAIT_OBJECT_0
+                    } else if (ms == 0u) {
+                        ret_stdcall(c, 2, 0x00000102u); // WAIT_TIMEOUT
+                    } else {
+                        ret_stdcall(c, 2, 0u); // Avoid deadlock on single thread
+                    }
+                    return true;
+                }
+            }
             ret_stdcall(c, 2, 0u); // WAIT_OBJECT_0
             return true;
         }
         if (!strcmp(sym, "CreateThread")) {
-            // Save render-thread entry + param; executed cooperatively when MsgWaitForMultipleObjects runs!
-            p->render_thread_fn = arg_u32(c, 2);
-            p->render_thread_arg = arg_u32(c, 3);
-            p->app_this_va = p->render_thread_arg;
+            uint32_t start_va = arg_u32(c, 2);
+            uint32_t param = arg_u32(c, 3);
             uint32_t tid_va = arg_u32(c, 5);
             if (tid_va) mem_wr32(c->mem, tid_va, 0x1008u);
-            fprintf(stderr, "[WW] CreateThread captured start=0x%08x arg=0x%08x\n",
-                    p->render_thread_fn, p->render_thread_arg);
+            fprintf(stderr, "[WW2] CreateThread running synchronously start=0x%08x arg=0x%08x\n", start_va, param);
+            // Pop CreateThread's 6 args first, then execute finite worker thread synchronously
+            // (preserving all caller registers & stack deterministically!).
             ret_stdcall(c, 6, 0x00080001u);
+            if (start_va) {
+                uint32_t seax = c->eax, secx = c->ecx, sedx = c->edx;
+                uint32_t sebx = c->ebx, sesi = c->esi, sedi = c->edi, sebp = c->ebp, sesp = c->esp;
+                push32(c, param);
+                push32(c, 0x7EFFFF04u);
+                recomp_dispatch(c, start_va);
+                c->eax = seax; c->ecx = secx; c->edx = sedx;
+                c->ebx = sebx; c->esi = sesi; c->edi = sedi; c->ebp = sebp; c->esp = sesp;
+            }
             return true;
         }
         if (!strcmp(sym, "ResumeThread")) { ret_stdcall(c, 1, 1u); return true; }
-        if (!strcmp(sym, "ExitThread")) { ret_stdcall(c, 1, 0u); return true; }
+        // Gate 1: All noreturn APIs unwind cleanly via longjmp — NEVER return into int3!
+        if (!strcmp(sym, "ExitThread")) {
+            ww2_exit_unwind(p, (int)arg_u32(c, 0));
+            return true;
+        }
+        if (!strcmp(sym, "ExitProcess") || !strcmp(sym, "FatalExit")) {
+            ww2_exit_unwind(p, (int)arg_u32(c, 0));
+            return true;
+        }
+        if (!strcmp(sym, "TerminateProcess")) {
+            ww2_exit_unwind(p, (int)arg_u32(c, 1));
+            return true;
+        }
         if (!strcmp(sym, "GetExitCodeProcess")) {
             uint32_t out_va = arg_u32(c, 1);
             if (out_va) mem_wr32(c->mem, out_va, 0u);
@@ -910,7 +1122,7 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             return true;
         }
 
-        // TLS
+        // TLS & FLS (backed by real slots so MSVC CRT _ptd persists across calls!)
         if (!strcmp(sym, "TlsAlloc")) {
             uint32_t idx = 0xFFFFFFFFu;
             for (uint32_t i = 0; i < WW_MAX_TLS; i++) {
@@ -919,18 +1131,27 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             ret_stdcall(c, 0, idx);
             return true;
         }
-        if (!strcmp(sym, "TlsFree")) {
+        if (!strcmp(sym, "FlsAlloc")) {
+            uint32_t idx = 0xFFFFFFFFu;
+            for (uint32_t i = 0; i < WW_MAX_TLS; i++) {
+                if (!p->tls_used[i]) { p->tls_used[i] = true; p->tls_values[i] = 0; idx = i; break; }
+            }
+            ret_stdcall(c, 1, idx);
+            return true;
+        }
+        if (!strcmp(sym, "TlsFree") || !strcmp(sym, "FlsFree")) {
             uint32_t idx = arg_u32(c, 0);
-            if (idx < WW_MAX_TLS) p->tls_used[idx] = false;
+            if (idx < WW_MAX_TLS) { p->tls_used[idx] = false; p->tls_values[idx] = 0; }
             ret_stdcall(c, 1, 1u);
             return true;
         }
-        if (!strcmp(sym, "TlsGetValue")) {
+        if (!strcmp(sym, "TlsGetValue") || !strcmp(sym, "FlsGetValue")) {
             uint32_t idx = arg_u32(c, 0);
+            c->last_error = 0u;
             ret_stdcall(c, 1, idx < WW_MAX_TLS ? p->tls_values[idx] : 0u);
             return true;
         }
-        if (!strcmp(sym, "TlsSetValue")) {
+        if (!strcmp(sym, "TlsSetValue") || !strcmp(sym, "FlsSetValue")) {
             uint32_t idx = arg_u32(c, 0);
             if (idx < WW_MAX_TLS) p->tls_values[idx] = arg_u32(c, 1);
             ret_stdcall(c, 2, 1u);
@@ -938,83 +1159,92 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
         }
 
         // Process / CRT / Locale / Codepage
+        if (!strcmp(sym, "EncodePointer") || !strcmp(sym, "DecodePointer")) {
+            ret_stdcall(c, 1, arg_u32(c, 0));
+            return true;
+        }
+        if (!strcmp(sym, "IsProcessorFeaturePresent")) {
+            uint32_t feat = arg_u32(c, 0);
+            // Report MMX(3), SSE(6), SSE2(10), RDTSC(8)
+            uint32_t has = (feat == 3u || feat == 6u || feat == 8u || feat == 10u) ? 1u : 0u;
+            ret_stdcall(c, 1, has);
+            return true;
+        }
         if (!strcmp(sym, "GetLastError")) { ret_stdcall(c, 0, c->last_error); return true; }
         if (!strcmp(sym, "SetLastError")) { c->last_error = arg_u32(c, 0); ret_stdcall(c, 1, 0u); return true; }
         if (!strcmp(sym, "GetCurrentProcessId")) { ret_stdcall(c, 0, 0x1000u); return true; }
         if (!strcmp(sym, "GetCurrentThreadId")) { ret_stdcall(c, 0, 0x1004u); return true; }
         if (!strcmp(sym, "GetCurrentProcess")) { ret_stdcall(c, 0, 0xFFFFFFFFu); return true; }
+        if (!strcmp(sym, "GetCurrentThread")) { ret_stdcall(c, 0, 0xFFFFFFFEu); return true; }
         if (!strcmp(sym, "IsDebuggerPresent")) { ret_stdcall(c, 0, 0u); return true; }
         if (!strcmp(sym, "SetUnhandledExceptionFilter")) { ret_stdcall(c, 1, 0u); return true; }
         if (!strcmp(sym, "UnhandledExceptionFilter")) { ret_stdcall(c, 1, 0u); return true; }
-        if (!strcmp(sym, "OutputDebugStringA")) {
+        if (!strcmp(sym, "OutputDebugStringA") || !strcmp(sym, "OutputDebugStringW")) {
             char msg[256];
-            read_cstr(c, arg_u32(c, 0), msg, sizeof(msg));
+            if (!strcmp(sym, "OutputDebugStringW")) read_wstr(c, arg_u32(c, 0), msg, sizeof(msg));
+            else read_cstr(c, arg_u32(c, 0), msg, sizeof(msg));
             W32_LOG("Debug: %s", msg);
             ret_stdcall(c, 1, 0u);
             return true;
         }
-        if (!strcmp(sym, "ExitProcess") || !strcmp(sym, "TerminateProcess")) {
-            uint32_t code = !strcmp(sym, "ExitProcess") ? arg_u32(c, 0) : arg_u32(c, 1);
-            p->exited = true;
-            p->exit_code = (int)code;
-            if (p->exit_jb_valid) longjmp(p->exit_jb, 1);
-            ret_stdcall(c, !strcmp(sym, "ExitProcess") ? 1 : 2, 0u);
-            return true;
-        }
-        if (!strcmp(sym, "GetModuleHandleA")) {
+        if (!strcmp(sym, "GetModuleHandleA") || !strcmp(sym, "GetModuleHandleW")) {
             uint32_t nm_va = arg_u32(c, 0);
             if (!nm_va) { ret_stdcall(c, 1, WW2_EXE_IMAGE_BASE); return true; }
             char nm[128];
-            read_cstr(c, nm_va, nm, sizeof(nm));
+            if (!strcmp(sym, "GetModuleHandleW")) read_wstr(c, nm_va, nm, sizeof(nm));
+            else read_cstr(c, nm_va, nm, sizeof(nm));
             ret_stdcall(c, 1, ww_module_load(p, nm));
             return true;
         }
-        if (!strcmp(sym, "LoadLibraryA")) {
+        if (!strcmp(sym, "LoadLibraryA") || !strcmp(sym, "LoadLibraryW")) {
             char nm[128];
-            read_cstr(c, arg_u32(c, 0), nm, sizeof(nm));
+            if (!strcmp(sym, "LoadLibraryW")) read_wstr(c, arg_u32(c, 0), nm, sizeof(nm));
+            else read_cstr(c, arg_u32(c, 0), nm, sizeof(nm));
             ret_stdcall(c, 1, ww_module_load(p, nm));
             return true;
         }
         if (!strcmp(sym, "GetProcAddress")) {
             uint32_t hmod = arg_u32(c, 0), nm_va = arg_u32(c, 1);
             char nm[128];
-            read_cstr(c, nm_va, nm, sizeof(nm));
+            if (nm_va < 0x10000u) snprintf(nm, sizeof(nm), "#%u", nm_va);
+            else read_cstr(c, nm_va, nm, sizeof(nm));
             const char* dname = ww_module_name(p, hmod);
-            // Return 0 for optional modern Vista+ CRT procs like FlsAlloc/EncodePointer/DecodePointer/IsProcessorFeaturePresent
-            if (!strcmp(nm, "FlsAlloc") || !strcmp(nm, "FlsGetValue") || !strcmp(nm, "FlsSetValue") ||
-                !strcmp(nm, "FlsFree") || !strcmp(nm, "EncodePointer") || !strcmp(nm, "DecodePointer") ||
-                !strcmp(nm, "InitializeCriticalSectionAndSpinCount") || !strcmp(nm, "IsProcessorFeaturePresent")) {
-                ret_stdcall(c, 2, 0u);
-                return true;
-            }
             uint32_t thunk = ww_register_thunk(p, dname, nm);
             if (thunk == 0) {
-                /* Torque turns a null result into its own stub that returns 0,
-                 * which callers read as success. Never let that pass silently. */
                 fprintf(stderr, "[WW2] GetProcAddress(%s, %s) -> NULL (thunks=%u/%u)\n",
                         dname, nm, p->thunk_count, (unsigned)WW_MAX_THUNKS);
             }
             ret_stdcall(c, 2, thunk);
             return true;
         }
-        if (!strcmp(sym, "GetModuleFileNameA")) {
+        if (!strcmp(sym, "GetModuleFileNameA") || !strcmp(sym, "GetModuleFileNameW")) {
             uint32_t buf_va = arg_u32(c, 1), cap = arg_u32(c, 2);
-            ret_stdcall(c, 3, write_cstr(c, buf_va, cap, "C:\\Westward\\Westward.exe"));
+            const char* exe_path = "C:\\Westward2\\Westward_II.exe";
+            uint32_t n = !strcmp(sym, "GetModuleFileNameW")
+                ? write_wstr(c, buf_va, cap, exe_path)
+                : write_cstr(c, buf_va, cap, exe_path);
+            ret_stdcall(c, 3, n);
             return true;
         }
         if (!strcmp(sym, "GetCommandLineA")) {
             uint32_t va = WW_TEB_VA + 0x100u;
-            write_cstr(c, va, 64u, "\"C:\\Westward\\Westward.exe\"");
+            write_cstr(c, va, 128u, "\"C:\\Westward2\\Westward_II.exe\"");
             ret_stdcall(c, 0, va);
             return true;
         }
-        if (!strcmp(sym, "GetStartupInfoA")) {
+        if (!strcmp(sym, "GetCommandLineW")) {
+            uint32_t va = WW_TEB_VA + 0x300u;
+            write_wstr(c, va, 128u, "\"C:\\Westward2\\Westward_II.exe\"");
+            ret_stdcall(c, 0, va);
+            return true;
+        }
+        if (!strcmp(sym, "GetStartupInfoA") || !strcmp(sym, "GetStartupInfoW")) {
             uint32_t va = arg_u32(c, 0);
             if (va) { memset(c->mem + va, 0, 68); mem_wr32(c->mem, va, 68u); }
             ret_stdcall(c, 1, 0u);
             return true;
         }
-        if (!strcmp(sym, "GetVersionExA")) {
+        if (!strcmp(sym, "GetVersionExA") || !strcmp(sym, "GetVersionExW")) {
             uint32_t va = arg_u32(c, 0);
             if (va) {
                 mem_wr32(c->mem, va + 4u, 5u); // Windows XP 5.1
@@ -1025,7 +1255,7 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             ret_stdcall(c, 1, 1u);
             return true;
         }
-        if (!strcmp(sym, "GetEnvironmentStrings")) {
+        if (!strcmp(sym, "GetEnvironmentStrings") || !strcmp(sym, "GetEnvironmentStringsA")) {
             uint32_t va = WW_TEB_VA + 0x200u;
             mem_wr16(c->mem, va, 0u);
             ret_stdcall(c, 0, va);
@@ -1041,7 +1271,14 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             ret_stdcall(c, 1, 1u);
             return true;
         }
-        if (!strcmp(sym, "SetEnvironmentVariableA")) { ret_stdcall(c, 2, 1u); return true; }
+        if (!strcmp(sym, "GetEnvironmentVariableA") || !strcmp(sym, "GetEnvironmentVariableW")) {
+            ret_stdcall(c, 3, 0u);
+            return true;
+        }
+        if (!strcmp(sym, "SetEnvironmentVariableA") || !strcmp(sym, "SetEnvironmentVariableW")) {
+            ret_stdcall(c, 2, 1u);
+            return true;
+        }
         if (!strcmp(sym, "SetHandleCount")) { ret_stdcall(c, 1, arg_u32(c, 0)); return true; }
         if (!strcmp(sym, "GetStdHandle")) { ret_stdcall(c, 1, arg_u32(c, 0)); return true; }
         if (!strcmp(sym, "SetStdHandle")) { ret_stdcall(c, 2, 1u); return true; }
@@ -1064,6 +1301,8 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             ret_stdcall(c, 2, 1u);
             return true;
         }
+        if (!strcmp(sym, "IsDBCSLeadByte")) { ret_stdcall(c, 1, 0u); return true; }
+        if (!strcmp(sym, "IsDBCSLeadByteEx")) { ret_stdcall(c, 2, 0u); return true; }
         if (!strcmp(sym, "MultiByteToWideChar")) {
             uint32_t src_va = arg_u32(c, 2);
             int32_t src_len = (int32_t)arg_u32(c, 3);
@@ -1085,6 +1324,8 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             int32_t src_len = (int32_t)arg_u32(c, 3);
             uint32_t dst_va = arg_u32(c, 4);
             int32_t dst_cap = (int32_t)arg_u32(c, 5);
+            uint32_t used_def = arg_u32(c, 7);
+            if (used_def) mem_wr32(c->mem, used_def, 0u);
             if (src_len < 0) {
                 src_len = 0;
                 while (mem_rd16(c->mem, src_va + (uint32_t)src_len * 2u)) src_len++;
@@ -1099,12 +1340,18 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             ret_stdcall(c, 8, (uint32_t)n);
             return true;
         }
-        if (!strcmp(sym, "GetStringTypeW") || !strcmp(sym, "GetStringTypeA")) {
-            bool wide = !strcmp(sym, "GetStringTypeW");
-            uint32_t src_va = arg_u32(c, wide ? 1u : 2u);
-            int32_t len = (int32_t)arg_u32(c, wide ? 2u : 3u);
-            uint32_t out_va = arg_u32(c, wide ? 3u : 4u);
-            if (len < 0) len = 1;
+        if (!strcmp(sym, "GetStringTypeW") || !strcmp(sym, "GetStringTypeA") ||
+            !strcmp(sym, "GetStringTypeExA") || !strcmp(sym, "GetStringTypeExW")) {
+            bool is_w4 = !strcmp(sym, "GetStringTypeW");
+            bool wide = is_w4 || !strcmp(sym, "GetStringTypeExW");
+            uint32_t src_va = arg_u32(c, is_w4 ? 1u : 2u);
+            int32_t len = (int32_t)arg_u32(c, is_w4 ? 2u : 3u);
+            uint32_t out_va = arg_u32(c, is_w4 ? 3u : 4u);
+            if (len < 0) {
+                len = 0;
+                while (wide ? mem_rd16(c->mem, src_va + (uint32_t)len * 2u) : mem_rd8(c->mem, src_va + (uint32_t)len)) len++;
+                len++;
+            }
             for (int32_t i = 0; i < len; i++) {
                 int ch = wide ? (int)mem_rd16(c->mem, src_va + (uint32_t)i * 2u) : (int)mem_rd8(c->mem, src_va + (uint32_t)i);
                 uint16_t f = 0;
@@ -1120,11 +1367,12 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
                 }
                 mem_wr16(c->mem, out_va + (uint32_t)i * 2u, f);
             }
-            ret_stdcall(c, wide ? 4u : 5u, 1u);
+            ret_stdcall(c, is_w4 ? 4u : 5u, 1u);
             return true;
         }
-        if (!strcmp(sym, "LCMapStringA") || !strcmp(sym, "LCMapStringW")) {
-            bool wide = !strcmp(sym, "LCMapStringW");
+        if (!strcmp(sym, "LCMapStringA") || !strcmp(sym, "LCMapStringW") || !strcmp(sym, "LCMapStringEx")) {
+            bool is_ex = !strcmp(sym, "LCMapStringEx");
+            bool wide = is_ex || !strcmp(sym, "LCMapStringW");
             uint32_t flags = arg_u32(c, 1), src_va = arg_u32(c, 2);
             int32_t slen = (int32_t)arg_u32(c, 3);
             uint32_t dst_va = arg_u32(c, 4);
@@ -1134,7 +1382,7 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
                 while (wide ? mem_rd16(c->mem, src_va + (uint32_t)slen * 2u) : mem_rd8(c->mem, src_va + (uint32_t)slen)) slen++;
                 slen++;
             }
-            if (dcap == 0 || !dst_va) { ret_stdcall(c, 6, (uint32_t)slen); return true; }
+            if (dcap == 0 || !dst_va) { ret_stdcall(c, is_ex ? 9u : 6u, (uint32_t)slen); return true; }
             int32_t n = slen < dcap ? slen : dcap;
             for (int32_t i = 0; i < n; i++) {
                 int ch = wide ? (int)mem_rd16(c->mem, src_va + (uint32_t)i * 2u) : (int)mem_rd8(c->mem, src_va + (uint32_t)i);
@@ -1145,7 +1393,7 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
                 if (wide) mem_wr16(c->mem, dst_va + (uint32_t)i * 2u, (uint16_t)ch);
                 else mem_wr8(c->mem, dst_va + (uint32_t)i, (uint8_t)ch);
             }
-            ret_stdcall(c, 6, (uint32_t)n);
+            ret_stdcall(c, is_ex ? 9u : 6u, (uint32_t)n);
             return true;
         }
         if (!strcmp(sym, "CompareStringA") || !strcmp(sym, "CompareStringW")) {
@@ -1166,14 +1414,32 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
                 if (c1 != c2) { cmp = c1 < c2 ? -1 : 1; break; }
                 i++;
             }
-            ret_stdcall(c, 6, cmp < 0 ? 1u : (cmp > 0 ? 3u : 2u)); // CSTR_LESS_THAN / EQUAL / GREATER_THAN
+            ret_stdcall(c, 6, cmp < 0 ? 1u : (cmp > 0 ? 3u : 2u));
             return true;
         }
-        if (!strcmp(sym, "GetLocaleInfoA")) {
+        if (!strcmp(sym, "lstrcmpW") || !strcmp(sym, "lstrcmpiW") ||
+            !strcmp(sym, "lstrcmpA") || !strcmp(sym, "lstrcmpiA")) {
+            bool wide = sym[strlen(sym) - 1] == 'W';
+            bool nocase = (sym[6] == 'i');
+            uint32_t s1 = arg_u32(c, 0), s2 = arg_u32(c, 1);
+            int32_t i = 0, cmp = 0;
+            while (true) {
+                int c1 = wide ? mem_rd16(c->mem, s1 + (uint32_t)i * 2u) : mem_rd8(c->mem, s1 + (uint32_t)i);
+                int c2 = wide ? mem_rd16(c->mem, s2 + (uint32_t)i * 2u) : mem_rd8(c->mem, s2 + (uint32_t)i);
+                if (nocase && c1 < 128 && c2 < 128) { c1 = tolower(c1); c2 = tolower(c2); }
+                if (c1 != c2) { cmp = c1 < c2 ? -1 : 1; break; }
+                if (c1 == 0) break;
+                i++;
+            }
+            ret_stdcall(c, 2, (uint32_t)cmp);
+            return true;
+        }
+        if (!strcmp(sym, "GetLocaleInfoA") || !strcmp(sym, "GetLocaleInfoW")) {
+            bool wide = !strcmp(sym, "GetLocaleInfoW");
             uint32_t dst_va = arg_u32(c, 2), cap = arg_u32(c, 3);
             const char* val = "1252";
             if (cap == 0 || !dst_va) ret_stdcall(c, 4, (uint32_t)(strlen(val) + 1));
-            else ret_stdcall(c, 4, write_cstr(c, dst_va, cap, val) + 1u);
+            else ret_stdcall(c, 4, (wide ? write_wstr(c, dst_va, cap, val) : write_cstr(c, dst_va, cap, val)) + 1u);
             return true;
         }
         if (!strcmp(sym, "RaiseException")) {
@@ -1186,42 +1452,67 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
         if (!strcmp(sym, "RtlUnwind")) { ret_stdcall(c, 4, 0u); return true; }
     }
 
-    // ======== USER32.dll ========
-    if (strcasecmp(dll, "USER32.dll") == 0) {
-        if (!strcmp(sym, "RegisterClassA")) {
+    // ======== USER32.dll & unicows.dll ========
+    if (strcasecmp(dll, "USER32.dll") == 0 || strcasecmp(dll, "USER32") == 0 ||
+        strcasecmp(dll, "unicows.dll") == 0 || strcasecmp(dll, "unicows") == 0) {
+        if (!strcmp(sym, "RegisterClassA") || !strcmp(sym, "RegisterClassW") ||
+            !strcmp(sym, "RegisterClassExA") || !strcmp(sym, "RegisterClassExW")) {
             uint32_t wc_va = arg_u32(c, 0);
             if (wc_va) {
-                p->wndproc_va = mem_rd32(c->mem, wc_va + 4u); // WNDCLASSA.lpfnWndProc
+                bool is_ex = (strstr(sym, "Ex") != NULL);
+                uint32_t wp = mem_rd32(c->mem, wc_va + (is_ex ? 8u : 4u));
+                // Never let a Curtain/dummy class using DefWindowProc thunk overwrite the real guest WndProc!
+                if (wp && wp < WW_THUNK_BASE) {
+                    p->wndproc_va = wp;
+                }
             }
             ret_stdcall(c, 1, 0xC001u);
             return true;
         }
-        if (!strcmp(sym, "CreateWindowExA")) {
+        if (!strcmp(sym, "UnregisterClassA") || !strcmp(sym, "UnregisterClassW")) {
+            ret_stdcall(c, 2, 1u);
+            return true;
+        }
+        if (!strcmp(sym, "CreateWindowExA") || !strcmp(sym, "CreateWindowExW")) {
             uint32_t ex_style = arg_u32(c, 0);
             uint32_t style = arg_u32(c, 3);
             uint32_t lpparam = arg_u32(c, 11);
             p->wnd_ex_style = ex_style;
             p->wnd_style = style;
             p->main_hwnd = WW_MAIN_HWND;
-            // Send WM_CREATE (0x0001) with CREATESTRUCTA containing lpCreateParams at +0!
-            // CGapiApplication static WndProc (0x4C47A0) stores *(uint32_t*)lParam into [0x524488]!
             if (p->wndproc_va) {
                 uint32_t cs_va = WW_TEB_VA + 0x500u;
                 memset(c->mem + cs_va, 0, 48);
                 mem_wr32(c->mem, cs_va + 0u, lpparam);
                 ww_call_guest_stdcall4(p, p->wndproc_va, p->main_hwnd, 0x0001u, 0u, cs_va);
+                ww_call_guest_stdcall4(p, p->wndproc_va, p->main_hwnd, 0x0006u, 1u, 0u); // WM_ACTIVATE(WA_ACTIVE)
+                ww_call_guest_stdcall4(p, p->wndproc_va, p->main_hwnd, 0x0007u, 0u, 0u); // WM_SETFOCUS
             }
             ret_stdcall(c, 12, p->main_hwnd);
             return true;
         }
         if (!strcmp(sym, "DestroyWindow")) { ret_stdcall(c, 1, 1u); return true; }
-        if (!strcmp(sym, "DefWindowProcA")) { ret_stdcall(c, 4, 0u); return true; }
-        if (!strcmp(sym, "FindWindowA")) { ret_stdcall(c, 2, 0u); return true; }
+        if (!strcmp(sym, "DefWindowProcA") || !strcmp(sym, "DefWindowProcW")) { ret_stdcall(c, 4, 0u); return true; }
+        if (!strcmp(sym, "FindWindowA") || !strcmp(sym, "FindWindowW")) { ret_stdcall(c, 2, 0u); return true; }
+        if (!strcmp(sym, "GetActiveWindow")) { ret_stdcall(c, 0, p->main_hwnd); return true; }
+        if (!strcmp(sym, "GetLastActivePopup")) { ret_stdcall(c, 1, p->main_hwnd); return true; }
+        if (!strcmp(sym, "GetProcessWindowStation")) { ret_stdcall(c, 0, 0x00090001u); return true; }
+        if (!strcmp(sym, "GetUserObjectInformationA") || !strcmp(sym, "GetUserObjectInformationW")) {
+            uint32_t idx = arg_u32(c, 1), buf_va = arg_u32(c, 2), cap = arg_u32(c, 3), out_len = arg_u32(c, 4);
+            if (idx == 1u && buf_va && cap >= 12u) { // UOI_FLAGS
+                mem_wr32(c->mem, buf_va + 0u, 0u);
+                mem_wr32(c->mem, buf_va + 4u, 0u);
+                mem_wr32(c->mem, buf_va + 8u, 1u); // WSF_VISIBLE
+            }
+            if (out_len) mem_wr32(c->mem, out_len, 12u);
+            ret_stdcall(c, 5, 1u);
+            return true;
+        }
         if (!strcmp(sym, "GetSystemMetrics")) {
             uint32_t idx = arg_u32(c, 0);
             uint32_t val = 0;
-            if (idx == 0u) val = WW_SCREEN_W;      // SM_CXSCREEN
-            else if (idx == 1u) val = WW_SCREEN_H; // SM_CYSCREEN
+            if (idx == 0u) val = (uint32_t)(p->screen_w > 0 ? p->screen_w : WW_SCREEN_W);
+            else if (idx == 1u) val = (uint32_t)(p->screen_h > 0 ? p->screen_h : WW_SCREEN_H);
             ret_stdcall(c, 1, val);
             return true;
         }
@@ -1230,8 +1521,8 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             if (rc_va) {
                 mem_wr32(c->mem, rc_va + 0u, 0u);
                 mem_wr32(c->mem, rc_va + 4u, 0u);
-                mem_wr32(c->mem, rc_va + 8u, WW_SCREEN_W);
-                mem_wr32(c->mem, rc_va + 12u, WW_SCREEN_H);
+                mem_wr32(c->mem, rc_va + 8u, (uint32_t)(p->screen_w > 0 ? p->screen_w : WW_SCREEN_W));
+                mem_wr32(c->mem, rc_va + 12u, (uint32_t)(p->screen_h > 0 ? p->screen_h : WW_SCREEN_H));
             }
             ret_stdcall(c, 2, 1u);
             return true;
@@ -1240,9 +1531,7 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             uint32_t pt_va = arg_u32(c, 0);
             if (pt_va) {
                 int32_t x = p->mouse_x, y = p->mouse_y;
-                // In Android touch mode, park polled cursor away from screen borders on finger-up
-                // to cleanly suppress accidental PC edge-scrolling!
-                if (p->touch_mode && !p->touch_down) {
+                if (p->touch_mode && !p->touch_down && !p->hw_mouse_active) {
                     if (x < 24) x = 24;
                     if (x > WW_SCREEN_W - 25) x = WW_SCREEN_W - 25;
                     if (y < 24) y = 24;
@@ -1254,13 +1543,14 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             ret_stdcall(c, 1, 1u);
             return true;
         }
-        if (!strcmp(sym, "ScreenToClient")) { ret_stdcall(c, 2, 1u); return true; }
+        if (!strcmp(sym, "ScreenToClient") || !strcmp(sym, "ClientToScreen")) { ret_stdcall(c, 2, 1u); return true; }
         if (!strcmp(sym, "SetCapture")) {
             uint32_t prev = p->capture_hwnd;
             p->capture_hwnd = arg_u32(c, 0);
             ret_stdcall(c, 1, prev);
             return true;
         }
+        if (!strcmp(sym, "GetCapture")) { ret_stdcall(c, 0, p->capture_hwnd); return true; }
         if (!strcmp(sym, "ReleaseCapture")) { p->capture_hwnd = 0; ret_stdcall(c, 0, 1u); return true; }
         if (!strcmp(sym, "TrackMouseEvent")) { ret_stdcall(c, 1, 1u); return true; }
         if (!strcmp(sym, "ShowCursor")) {
@@ -1269,7 +1559,11 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             return true;
         }
         if (!strcmp(sym, "SetCursor")) { ret_stdcall(c, 1, arg_u32(c, 0)); return true; }
-        if (!strcmp(sym, "LoadCursorA") || !strcmp(sym, "LoadIconA")) { ret_stdcall(c, 2, 0x00031001u); return true; }
+        if (!strcmp(sym, "LoadCursorA") || !strcmp(sym, "LoadCursorW") ||
+            !strcmp(sym, "LoadIconA") || !strcmp(sym, "LoadIconW")) {
+            ret_stdcall(c, 2, 0x00031001u);
+            return true;
+        }
         if (!strcmp(sym, "GetDC")) {
             ret_stdcall(c, 1, ww_gdi_get_window_dc(p, arg_u32(c, 0)));
             return true;
@@ -1279,21 +1573,36 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             ret_stdcall(c, 2, 1u);
             return true;
         }
-        if (!strcmp(sym, "SetWindowPos")) { ret_stdcall(c, 7, 1u); return true; }
-        if (!strcmp(sym, "MoveWindow")) { ret_stdcall(c, 6, 1u); return true; }
+        if (!strcmp(sym, "SetWindowPos")) {
+            int32_t w = (int32_t)arg_u32(c, 4), h = (int32_t)arg_u32(c, 5);
+            uint32_t flags = arg_u32(c, 6);
+            if (!(flags & 1u) && w >= 640 && h >= 480 && w <= 2048 && h <= 2048) {
+                p->screen_w = w; p->screen_h = h;
+            }
+            ret_stdcall(c, 7, 1u);
+            return true;
+        }
+        if (!strcmp(sym, "MoveWindow")) {
+            int32_t w = (int32_t)arg_u32(c, 3), h = (int32_t)arg_u32(c, 4);
+            if (w >= 640 && h >= 480 && w <= 2048 && h <= 2048) {
+                p->screen_w = w; p->screen_h = h;
+            }
+            ret_stdcall(c, 6, 1u);
+            return true;
+        }
         if (!strcmp(sym, "ShowWindow")) { ret_stdcall(c, 2, 1u); return true; }
         if (!strcmp(sym, "BringWindowToTop") || !strcmp(sym, "SetForegroundWindow") ||
             !strcmp(sym, "UpdateWindow") || !strcmp(sym, "SetActiveWindow") || !strcmp(sym, "SetFocus")) {
             ret_stdcall(c, 1, p->main_hwnd);
             return true;
         }
-        if (!strcmp(sym, "GetWindowLongA")) {
+        if (!strcmp(sym, "GetWindowLongA") || !strcmp(sym, "GetWindowLongW")) {
             int32_t idx = (int32_t)arg_u32(c, 1);
             uint32_t v = (idx == -16) ? p->wnd_style : ((idx == -20) ? p->wnd_ex_style : p->wnd_user_data);
             ret_stdcall(c, 2, v);
             return true;
         }
-        if (!strcmp(sym, "SetWindowLongA")) {
+        if (!strcmp(sym, "SetWindowLongA") || !strcmp(sym, "SetWindowLongW")) {
             int32_t idx = (int32_t)arg_u32(c, 1);
             uint32_t nv = arg_u32(c, 2), ov = 0;
             if (idx == -16) { ov = p->wnd_style; p->wnd_style = nv; }
@@ -1302,20 +1611,46 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             ret_stdcall(c, 3, ov);
             return true;
         }
-        if (!strcmp(sym, "SetClassLongA")) { ret_stdcall(c, 3, 0u); return true; }
-        if (!strcmp(sym, "PostMessageA")) {
+        if (!strcmp(sym, "SetClassLongA") || !strcmp(sym, "SetClassLongW")) { ret_stdcall(c, 3, 0u); return true; }
+        if (!strcmp(sym, "GetKeyState") || !strcmp(sym, "GetAsyncKeyState")) {
+            uint32_t vk = arg_u32(c, 0) & 0xFFu;
+            uint16_t st = (p->key_state[vk] & 0x80u) ? 0x8000u : 0u;
+            ret_stdcall(c, 1, (uint32_t)st);
+            return true;
+        }
+        if (!strcmp(sym, "GetKeyboardState")) {
+            uint32_t dst = arg_u32(c, 0);
+            if (dst) memcpy(c->mem + dst, p->key_state, 256);
+            ret_stdcall(c, 1, 1u);
+            return true;
+        }
+        if (!strcmp(sym, "PostMessageA") || !strcmp(sym, "PostMessageW")) {
             ww_post_msg(p, arg_u32(c, 0), arg_u32(c, 1), arg_u32(c, 2), arg_u32(c, 3));
             ret_stdcall(c, 4, 1u);
             return true;
         }
+        if (!strcmp(sym, "SendMessageA") || !strcmp(sym, "SendMessageW")) {
+            uint32_t hwnd = arg_u32(c, 0), msg = arg_u32(c, 1), wp = arg_u32(c, 2), lp = arg_u32(c, 3);
+            if (p->wndproc_va && hwnd == p->main_hwnd) {
+                ww_call_guest_stdcall4(p, p->wndproc_va, hwnd, msg, wp, lp);
+            }
+            ret_stdcall(c, 4, 0u);
+            return true;
+        }
         if (!strcmp(sym, "PostQuitMessage")) {
-            ww_request_quit(p);
+            // Post WM_QUIT cleanly so Torque's sub_602940 message loop unwinds WinMain & saves prefs
+            ww_post_msg(p, p->main_hwnd, 0x0012u, arg_u32(c, 0), 0u);
             ret_stdcall(c, 1, 0u);
             return true;
         }
-        if (!strcmp(sym, "PeekMessageA")) {
+        if (!strcmp(sym, "PeekMessageA") || !strcmp(sym, "PeekMessageW")) {
             uint32_t msg_va = arg_u32(c, 0);
             uint32_t flags = arg_u32(c, 4);
+            // Pace instant touch taps (MOVE+DOWN+UP) across consecutive Torque frames
+            if (p->btn_down_paced_frame == p->frame_count) {
+                ret_stdcall(c, 5, 0u);
+                return true;
+            }
             WWWinMsg m;
             if (ww_peek_msg(p, &m, (flags & 1u) != 0)) {
                 if (msg_va) {
@@ -1327,14 +1662,36 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
                     mem_wr32(c->mem, msg_va + 20u, (uint32_t)m.pt_x);
                     mem_wr32(c->mem, msg_va + 24u, (uint32_t)m.pt_y);
                 }
+                if ((flags & 1u) != 0 && (m.msg == 0x0201u || m.msg == 0x0204u)) {
+                    p->btn_down_paced_frame = p->frame_count;
+                }
                 ret_stdcall(c, 5, 1u);
             } else {
                 ret_stdcall(c, 5, 0u);
             }
             return true;
         }
+        if (!strcmp(sym, "GetMessageA") || !strcmp(sym, "GetMessageW")) {
+            uint32_t msg_va = arg_u32(c, 0);
+            WWWinMsg m;
+            if (ww_peek_msg(p, &m, true)) {
+                if (msg_va) {
+                    mem_wr32(c->mem, msg_va + 0u, m.hwnd);
+                    mem_wr32(c->mem, msg_va + 4u, m.msg);
+                    mem_wr32(c->mem, msg_va + 8u, m.wparam);
+                    mem_wr32(c->mem, msg_va + 12u, m.lparam);
+                    mem_wr32(c->mem, msg_va + 16u, m.time_ms);
+                    mem_wr32(c->mem, msg_va + 20u, (uint32_t)m.pt_x);
+                    mem_wr32(c->mem, msg_va + 24u, (uint32_t)m.pt_y);
+                }
+                ret_stdcall(c, 4, m.msg == 0x0012u ? 0u : 1u);
+            } else {
+                ret_stdcall(c, 4, 0u);
+            }
+            return true;
+        }
         if (!strcmp(sym, "TranslateMessage")) { ret_stdcall(c, 1, 1u); return true; }
-        if (!strcmp(sym, "DispatchMessageA")) {
+        if (!strcmp(sym, "DispatchMessageA") || !strcmp(sym, "DispatchMessageW")) {
             uint32_t msg_va = arg_u32(c, 0);
             if (msg_va && p->wndproc_va) {
                 uint32_t hwnd = mem_rd32(c->mem, msg_va + 0u);
@@ -1347,34 +1704,21 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             return true;
         }
         if (!strcmp(sym, "MsgWaitForMultipleObjects")) {
-            // Cooperative single-thread render loop entry point!
-            // CGapiApplication::Run reaches here right after CreateThread + ResumeThread.
-            if (p->render_thread_fn && !p->cooperative_running && !p->quit_requested) {
-                p->cooperative_running = true;
-                uint32_t fn = p->render_thread_fn;
-                uint32_t arg = p->render_thread_arg;
-                uint32_t saved_eax = c->eax, saved_ecx = c->ecx, saved_edx = c->edx;
-                uint32_t saved_ebx = c->ebx, saved_esi = c->esi, saved_edi = c->edi, saved_ebp = c->ebp;
-                uint32_t saved_esp = c->esp;
-                push32(c, arg);
-                push32(c, 0x7EFFFF03u);
-                recomp_dispatch(c, fn);
-                c->eax = saved_eax; c->ecx = saved_ecx; c->edx = saved_edx;
-                c->ebx = saved_ebx; c->esi = saved_esi; c->edi = saved_edi; c->ebp = saved_ebp;
-                c->esp = saved_esp;
-                p->cooperative_running = false;
-                ret_stdcall(c, 5, 0u); // WAIT_OBJECT_0 -> CGapiApplication::Run exits cleanly!
-                return true;
-            }
             ret_stdcall(c, 5, 0u); // WAIT_OBJECT_0
             return true;
         }
-        if (!strcmp(sym, "MessageBoxA")) {
+        if (!strcmp(sym, "MessageBoxA") || !strcmp(sym, "MessageBoxW")) {
+            bool wide = !strcmp(sym, "MessageBoxW");
             char text[512], cap[256];
-            read_cstr(c, arg_u32(c, 1), text, sizeof(text));
-            read_cstr(c, arg_u32(c, 2), cap, sizeof(cap));
+            if (wide) {
+                read_wstr(c, arg_u32(c, 1), text, sizeof(text));
+                read_wstr(c, arg_u32(c, 2), cap, sizeof(cap));
+            } else {
+                read_cstr(c, arg_u32(c, 1), text, sizeof(text));
+                read_cstr(c, arg_u32(c, 2), cap, sizeof(cap));
+            }
             uint32_t flags = arg_u32(c, 3);
-            fprintf(stderr, "[WW] MessageBoxA('%s', '%s', flags=0x%x)\n", cap, text, flags);
+            fprintf(stderr, "[WW2] %s('%s', '%s', flags=0x%x)\n", sym, cap, text, flags);
             int rc = (flags & 0x0Fu) == 4u ? 6 : 1; // IDYES(6) for MB_YESNO, else IDOK(1)
             if (p->on_messagebox) rc = p->on_messagebox(p->cb_user, cap, text, flags);
             ret_stdcall(c, 4, (uint32_t)rc);
@@ -1382,46 +1726,64 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
         }
     }
 
-    // ======== SHELL32.dll ========
-    if (strcasecmp(dll, "SHELL32.dll") == 0) {
-        if (!strcmp(sym, "SHGetSpecialFolderPathA")) {
+    // ======== SHELL32.dll & shfolder.dll ========
+    if (strcasecmp(dll, "SHELL32.dll") == 0 || strcasecmp(dll, "SHELL32") == 0 ||
+        strcasecmp(dll, "shfolder.dll") == 0 || strcasecmp(dll, "shfolder") == 0) {
+        if (!strcmp(sym, "SHGetSpecialFolderPathA") || !strcmp(sym, "SHGetSpecialFolderPathW")) {
             uint32_t out_va = arg_u32(c, 1);
-            write_cstr(c, out_va, 260u, "C:\\WestwardSave");
+            if (!strcmp(sym, "SHGetSpecialFolderPathW")) write_wstr(c, out_va, 260u, "C:\\Westward2Save");
+            else write_cstr(c, out_va, 260u, "C:\\Westward2Save");
             ret_stdcall(c, 4, 1u);
             return true;
         }
-        if (!strcmp(sym, "SHGetFolderPathA")) {
+        if (!strcmp(sym, "SHGetFolderPathA") || !strcmp(sym, "SHGetFolderPathW")) {
             uint32_t out_va = arg_u32(c, 4);
-            write_cstr(c, out_va, 260u, "C:\\WestwardSave");
+            if (!strcmp(sym, "SHGetFolderPathW")) write_wstr(c, out_va, 260u, "C:\\Westward2Save");
+            else write_cstr(c, out_va, 260u, "C:\\Westward2Save");
             ret_stdcall(c, 5, 0u); // S_OK
             return true;
         }
-        if (!strcmp(sym, "ShellExecuteA")) { ret_stdcall(c, 6, 33u); return true; }
-        if (!strcmp(sym, "ShellExecuteExA")) { ret_stdcall(c, 1, 1u); return true; }
+        if (!strcmp(sym, "ShellExecuteA") || !strcmp(sym, "ShellExecuteW")) {
+            char file[512];
+            if (!strcmp(sym, "ShellExecuteW")) read_wstr(c, arg_u32(c, 2), file, sizeof(file));
+            else read_cstr(c, arg_u32(c, 2), file, sizeof(file));
+            if (p->on_open_help) p->on_open_help(p->cb_user, file);
+            ret_stdcall(c, 6, 33u);
+            return true;
+        }
+        if (!strcmp(sym, "ShellExecuteExA") || !strcmp(sym, "ShellExecuteExW")) {
+            if (p->on_open_help) p->on_open_help(p->cb_user, "help/help.htm");
+            ret_stdcall(c, 1, 1u);
+            return true;
+        }
     }
 
     // ======== SHLWAPI.dll ========
-    if (strcasecmp(dll, "SHLWAPI.dll") == 0) {
-        if (!strcmp(sym, "PathIsDirectoryA")) {
+    if (strcasecmp(dll, "SHLWAPI.dll") == 0 || strcasecmp(dll, "SHLWAPI") == 0) {
+        if (!strcmp(sym, "PathIsDirectoryA") || !strcmp(sym, "PathIsDirectoryW")) {
             char path[512];
-            read_cstr(c, arg_u32(c, 0), path, sizeof(path));
+            if (!strcmp(sym, "PathIsDirectoryW")) read_wstr(c, arg_u32(c, 0), path, sizeof(path));
+            else read_cstr(c, arg_u32(c, 0), path, sizeof(path));
             bool is_dir = false;
-            bool ex = ww_vfs_exists(p, path, &is_dir);
+            bool ex = path[0] && ww_vfs_exists(p, path, &is_dir);
             ret_stdcall(c, 1, (ex && is_dir) ? 16u : 0u);
             return true;
         }
-        if (!strcmp(sym, "PathFileExistsA")) {
+        if (!strcmp(sym, "PathFileExistsA") || !strcmp(sym, "PathFileExistsW")) {
             char path[512];
-            read_cstr(c, arg_u32(c, 0), path, sizeof(path));
+            if (!strcmp(sym, "PathFileExistsW")) read_wstr(c, arg_u32(c, 0), path, sizeof(path));
+            else read_cstr(c, arg_u32(c, 0), path, sizeof(path));
             bool is_dir = false;
-            ret_stdcall(c, 1, ww_vfs_exists(p, path, &is_dir) ? 1u : 0u);
+            ret_stdcall(c, 1, (path[0] && ww_vfs_exists(p, path, &is_dir)) ? 1u : 0u);
             return true;
         }
     }
 
     // ======== ole32.dll ========
-    if (strcasecmp(dll, "ole32.dll") == 0) {
-        if (!strcmp(sym, "CoInitialize")) { ret_stdcall(c, 1, 0u); return true; }
+    if (strcasecmp(dll, "ole32.dll") == 0 || strcasecmp(dll, "ole32") == 0) {
+        if (!strcmp(sym, "CoInitialize") || !strcmp(sym, "OleInitialize")) { ret_stdcall(c, 1, 0u); return true; }
+        if (!strcmp(sym, "CoUninitialize") || !strcmp(sym, "OleUninitialize")) { ret_stdcall(c, 0, 0u); return true; }
+        if (!strcmp(sym, "CoCreateInstance")) { ret_stdcall(c, 5, 0x80040154u); return true; }
     }
 
     if (ww2_win32_ext_call(p, sym)) return true;

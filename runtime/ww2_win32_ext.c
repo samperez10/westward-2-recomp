@@ -1,27 +1,18 @@
-/* Win32 and Winsock entry points Westward II imports that the ported Westward 1
- * core never needed.
+/* Extended Win32, WINMM, IMM32, ADVAPI32, and offline WSOCK32 entry points
+ * imported statically or probed dynamically by Westward II (Torque Engine).
  *
- * Grouped by what the game uses them for:
- *   - filesystem/time: paths and timestamps for savegame and log handling
- *   - window/system:   the window plumbing Torque's platform layer calls
- *   - clipboard/IME:   text input; the IME stubs are the Android hook points
- *   - audio mixing:    winmm mixer, unused because playback is OpenAL
- *   - Winsock:         multiplayer and server browser; offline stubs so the
- *                      single-player path fails cleanly instead of trapping
- *
- * Anything that cannot be honoured returns the documented "unavailable" value
- * rather than a success the game would misread.
+ * Canonical KERNEL32/unicows A/W string, locale, file, and TLS/FLS handlers
+ * live in ww2_win32_core.c so there are zero duplicate divergent arities.
  */
 #define _GNU_SOURCE
 #include "ww2_host.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <time.h>
 
-/* Copy a path into the guest, honouring the Windows contract that an
- * undersized buffer still receives the required length. */
 static uint32_t copy_path(CpuContext* c, uint32_t va, uint32_t cap, const char* s) {
     const size_t len = strlen(s) + 1;
     if (!va || cap < len) return (uint32_t)len;
@@ -29,40 +20,26 @@ static uint32_t copy_path(CpuContext* c, uint32_t va, uint32_t cap, const char* 
     return (uint32_t)(len - 1);
 }
 
-/* UTF-16LE guest string -> ASCII. Torque probes the filesystem with the W
- * variants; the VFS is ASCII, so narrow on the way in. */
-static void read_wstr(CpuContext* c, uint32_t va, char* out, size_t cap) {
-    size_t i = 0;
-    if (!va) { out[0] = 0; return; }
-    while (i + 1 < cap) {
-        const uint16_t ch = mem_rd16(c->mem, va + (uint32_t)i * 2u);
-        if (!ch) break;
-        out[i++] = (ch < 0x80) ? (char)ch : '?';
-    }
-    out[i] = 0;
-}
-
 static uint32_t bswap32(uint32_t v) {
     return (v >> 24) | ((v >> 8) & 0x0000FF00u) | ((v << 8) & 0x00FF0000u) | (v << 24);
 }
 
-/* SYSTEMTIME -> FILETIME (100 ns units since 1601-01-01). */
 static uint64_t sys_time_to_ft(CpuContext* c, uint32_t va) {
-    uint16_t y = mem_rd16(c->mem, va + 0);
+    uint16_t y  = mem_rd16(c->mem, va + 0);
     uint16_t mo = mem_rd16(c->mem, va + 2);
-    uint16_t d = mem_rd16(c->mem, va + 6);
-    uint16_t h = mem_rd16(c->mem, va + 8);
+    uint16_t d  = mem_rd16(c->mem, va + 6);
+    uint16_t h  = mem_rd16(c->mem, va + 8);
     uint16_t mi = mem_rd16(c->mem, va + 10);
-    uint16_t s = mem_rd16(c->mem, va + 12);
+    uint16_t s  = mem_rd16(c->mem, va + 12);
     uint16_t ms = mem_rd16(c->mem, va + 14);
     struct tm tmv;
     memset(&tmv, 0, sizeof(tmv));
     tmv.tm_year = (int)y - 1900;
-    tmv.tm_mon = (int)mo - 1;
+    tmv.tm_mon  = (int)mo - 1;
     tmv.tm_mday = (int)d;
     tmv.tm_hour = (int)h;
-    tmv.tm_min = (int)mi;
-    tmv.tm_sec = (int)s;
+    tmv.tm_min  = (int)mi;
+    tmv.tm_sec  = (int)s;
     time_t t = timegm(&tmv);
     uint64_t secs = (uint64_t)(t + 11644473600LL);
     return secs * 10000000ull + (uint64_t)ms * 10000ull;
@@ -80,30 +57,81 @@ bool ww2_win32_ext_call(WWProcess* p, const char* sym) {
         ret_stdcall(c, 2, copy_path(c, arg_u32(c, 0), arg_u32(c, 1), "C:\\WINDOWS"));
         return true;
     }
-    if (!strcmp(sym, "GetDriveTypeA")) { ret_stdcall(c, 1, 3u); return true; } /* DRIVE_FIXED */
-    if (!strcmp(sym, "GetLogicalDriveStringsA")) {
-        /* Windows allows a size query with a null buffer, then a second call.
-         * The buffer is a double-null-terminated list, not a single string:
-         * the engine walks it with strlen-and-step, so the second NUL matters. */
-        const char k_drive[] = "C:\\";
-        const uint32_t need = (uint32_t)sizeof(k_drive); /* "C:\" + NUL */
-        const uint32_t cap = arg_u32(c, 0), buf = arg_u32(c, 1);
-        if (!buf || cap < need) { ret_stdcall(c, 2, need); return true; }
-        const uint32_t n = write_cstr(c, buf, cap, k_drive);
-        if (n && buf + n < 0x04000000u) mem_wr8(c->mem, buf + n, 0);
-        ret_stdcall(c, 2, need);
+    if (!strcmp(sym, "GetDriveTypeA") || !strcmp(sym, "GetDriveTypeW")) {
+        ret_stdcall(c, 1, 3u); // DRIVE_FIXED
         return true;
     }
-    if (!strcmp(sym, "PathIsDirectoryW")) { ret_stdcall(c, 1, 0u); return true; }
+    if (!strcmp(sym, "GetLogicalDriveStringsA")) {
+        /* Double-null-terminated list: "C:\\\0\0" (5 bytes total).
+         * Windows contract: if cap < 5 (or buf==NULL), return required size (5).
+         * On success, write all 5 bytes and return 4 (chars excluding final NUL). */
+        const uint32_t cap = arg_u32(c, 0), buf = arg_u32(c, 1);
+        if (!buf || cap < 5u) { ret_stdcall(c, 2, 5u); return true; }
+        mem_wr8(c->mem, buf + 0u, 'C');
+        mem_wr8(c->mem, buf + 1u, ':');
+        mem_wr8(c->mem, buf + 2u, '\\');
+        mem_wr8(c->mem, buf + 3u, '\0');
+        mem_wr8(c->mem, buf + 4u, '\0');
+        ret_stdcall(c, 2, 4u);
+        return true;
+    }
+    if (!strcmp(sym, "GetLogicalDriveStringsW")) {
+        const uint32_t cap = arg_u32(c, 0), buf = arg_u32(c, 1);
+        if (!buf || cap < 5u) { ret_stdcall(c, 2, 5u); return true; }
+        mem_wr16(c->mem, buf + 0u, 'C');
+        mem_wr16(c->mem, buf + 2u, ':');
+        mem_wr16(c->mem, buf + 4u, '\\');
+        mem_wr16(c->mem, buf + 6u, 0u);
+        mem_wr16(c->mem, buf + 8u, 0u);
+        ret_stdcall(c, 2, 4u);
+        return true;
+    }
+    if (!strcmp(sym, "GetLogicalDrives")) { ret_stdcall(c, 0, 0x4u); return true; } // C:
+    if (!strcmp(sym, "GetVolumeInformationA") || !strcmp(sym, "GetVolumeInformationW")) {
+        ret_stdcall(c, 8, 0u);
+        return true;
+    }
+    if (!strcmp(sym, "SetVolumeLabelA") || !strcmp(sym, "SetVolumeLabelW")) {
+        ret_stdcall(c, 2, 0u);
+        return true;
+    }
     if (!strcmp(sym, "EnumSystemLocalesA")) { ret_stdcall(c, 2, 1u); return true; }
     if (!strcmp(sym, "IsValidLocale")) { ret_stdcall(c, 2, 1u); return true; }
     if (!strcmp(sym, "GetUserDefaultLCID")) { ret_stdcall(c, 0, 0x0409u); return true; }
-    if (!strcmp(sym, "ToAscii")) {
-        mem_wr16(c->mem, arg_u32(c, 3), 0);
-        ret_stdcall(c, 5, 0u);
+    if (!strcmp(sym, "ToAscii") || !strcmp(sym, "ToUnicode")) {
+        bool is_uni = (sym[2] == 'U');
+        uint32_t vk = arg_u32(c, 0);
+        uint32_t ks_va = arg_u32(c, 2);
+        uint32_t out_va = arg_u32(c, 3);
+        int32_t cap = is_uni ? (int32_t)arg_u32(c, 4) : 1;
+        bool shifted = p->shift_down;
+        if (ks_va) {
+            if ((mem_rd8(c->mem, ks_va + 0x10u) & 0x80u) ||
+                (mem_rd8(c->mem, ks_va + 0xA0u) & 0x80u) ||
+                (mem_rd8(c->mem, ks_va + 0xA1u) & 0x80u)) {
+                shifted = true;
+            }
+        }
+        uint16_t ch = 0;
+        if (vk >= 'A' && vk <= 'Z') {
+            ch = shifted ? (uint16_t)vk : (uint16_t)(vk + ('a' - 'A'));
+        } else if ((vk >= '0' && vk <= '9') || vk == ' ') {
+            ch = (uint16_t)vk;
+        } else if (vk == 0xBDu) {
+            ch = shifted ? '_' : '-';
+        } else if (vk == 0xBEu) {
+            ch = '.';
+        }
+        uint32_t ret = 0;
+        if (ch && out_va && cap >= 1) {
+            mem_wr16(c->mem, out_va, ch);
+            ret = 1u;
+        } else if (out_va && !is_uni) {
+            mem_wr16(c->mem, out_va, 0u);
+        }
+        ret_stdcall(c, is_uni ? 6u : 5u, ret);
         return true;
     }
-    if (!strcmp(sym, "ToUnicode")) { ret_stdcall(c, 6, 0u); return true; }
 
     /* ---- files and timestamps -------------------------------------- */
     if (!strcmp(sym, "GetFileSize")) {
@@ -133,24 +161,14 @@ bool ww2_win32_ext_call(WWProcess* p, const char* sym) {
         return true;
     }
     if (!strcmp(sym, "LocalFileTimeToFileTime")) {
-        /* The port runs on UTC-equivalent time, so local == file time. */
         mem_wr64(c->mem, arg_u32(c, 1), mem_rd64(c->mem, arg_u32(c, 0)));
         ret_stdcall(c, 2, 1u);
         return true;
     }
-
-    /* ---- wide-character filesystem probes --------------------------- */
-    if (!strcmp(sym, "GetFileAttributesW")) {
+    if (!strcmp(sym, "GetFileAttributesExA") || !strcmp(sym, "GetFileAttributesExW")) {
         char path[512];
-        read_wstr(c, arg_u32(c, 0), path, sizeof(path));
-        bool is_dir = false;
-        const bool exists = path[0] && ww_vfs_exists(p, path, &is_dir);
-        ret_stdcall(c, 1, exists ? (is_dir ? 0x10u : 0x80u) : 0xFFFFFFFFu);
-        return true;
-    }
-    if (!strcmp(sym, "GetFileAttributesExW")) {
-        char path[512];
-        read_wstr(c, arg_u32(c, 0), path, sizeof(path));
+        if (!strcmp(sym, "GetFileAttributesExW")) read_wstr(c, arg_u32(c, 0), path, sizeof(path));
+        else read_cstr(c, arg_u32(c, 0), path, sizeof(path));
         bool is_dir = false;
         const bool exists = path[0] && ww_vfs_exists(p, path, &is_dir);
         const uint32_t info = arg_u32(c, 2);
@@ -160,6 +178,7 @@ bool ww2_win32_ext_call(WWProcess* p, const char* sym) {
             mem_wr64(c->mem, info + 0x0C, 0);
             mem_wr64(c->mem, info + 0x14, 0);
             mem_wr32(c->mem, info + 0x1C, 0);
+            mem_wr32(c->mem, info + 0x20, 0);
         }
         ret_stdcall(c, 3, exists ? 1u : 0u);
         return true;
@@ -167,18 +186,21 @@ bool ww2_win32_ext_call(WWProcess* p, const char* sym) {
 
     /* ---- window plumbing ------------------------------------------- */
     if (!strcmp(sym, "AdjustWindowRect")) { ret_stdcall(c, 3, 1u); return true; }
-    if (!strcmp(sym, "ClientToScreen")) { ret_stdcall(c, 2, 1u); return true; }
+    if (!strcmp(sym, "AdjustWindowRectEx")) { ret_stdcall(c, 4, 1u); return true; }
     if (!strcmp(sym, "MapWindowPoints")) { ret_stdcall(c, 4, 1u); return true; }
     if (!strcmp(sym, "ClipCursor")) { ret_stdcall(c, 1, 1u); return true; }
-    if (!strcmp(sym, "SetCursorPos")) { ret_stdcall(c, 2, 1u); return true; }
-    if (!strcmp(sym, "GetCapture")) { ret_stdcall(c, 0, 0u); return true; }
+    if (!strcmp(sym, "SetCursorPos")) {
+        p->mouse_x = (int32_t)arg_u32(c, 0);
+        p->mouse_y = (int32_t)arg_u32(c, 1);
+        ret_stdcall(c, 2, 1u);
+        return true;
+    }
     if (!strcmp(sym, "GetDesktopWindow")) { ret_stdcall(c, 0, 0x00010001u); return true; }
     if (!strcmp(sym, "GetForegroundWindow")) { ret_stdcall(c, 0, p->main_hwnd); return true; }
-    if (!strcmp(sym, "GetKeyState")) { ret_stdcall(c, 1, 0u); return true; }
     if (!strcmp(sym, "GetWindowThreadProcessId")) {
         uint32_t out = arg_u32(c, 1);
-        if (out) mem_wr32(c->mem, out, 1u);
-        ret_stdcall(c, 2, 1u);
+        if (out) mem_wr32(c->mem, out, 0x1000u);
+        ret_stdcall(c, 2, 0x1004u);
         return true;
     }
     if (!strcmp(sym, "SetTimer")) {
@@ -187,31 +209,114 @@ bool ww2_win32_ext_call(WWProcess* p, const char* sym) {
         return true;
     }
     if (!strcmp(sym, "KillTimer")) { ret_stdcall(c, 2, 1u); return true; }
+    if (!strcmp(sym, "ChangeDisplaySettingsA") || !strcmp(sym, "ChangeDisplaySettingsW")) {
+        ret_stdcall(c, 2, 0u); // DISP_CHANGE_SUCCESSFUL
+        return true;
+    }
+    if (!strcmp(sym, "EnumDisplaySettingsA") || !strcmp(sym, "EnumDisplaySettingsW")) {
+        bool wide = !strcmp(sym, "EnumDisplaySettingsW");
+        uint32_t mode = arg_u32(c, 1);
+        uint32_t dm = arg_u32(c, 2);
+        static const struct { uint32_t w, h, bpp; } kModes[] = {
+            { 800u,  600u, 32u },
+            { 1024u, 768u, 32u },
+            { 800u,  600u, 16u },
+            { 1024u, 768u, 16u },
+        };
+        uint32_t idx = 0;
+        if (mode == 0xFFFFFFFFu || mode == 0xFFFFFFFEu) {
+            idx = 0; // ENUM_CURRENT_SETTINGS / ENUM_REGISTRY_SETTINGS -> 800x600x32
+        } else if (mode < (sizeof(kModes) / sizeof(kModes[0]))) {
+            idx = mode;
+        } else {
+            ret_stdcall(c, 3, 0u);
+            return true;
+        }
+        if (dm) {
+            if (wide) {
+                memset(c->mem + dm, 0, 220);
+                mem_wr16(c->mem, dm + 68u, 220u);              // dmSize (DEVMODEW)
+                mem_wr32(c->mem, dm + 72u, 0x005C0000u);       // dmFields
+                mem_wr32(c->mem, dm + 168u, kModes[idx].bpp);  // dmBitsPerPel
+                mem_wr32(c->mem, dm + 172u, kModes[idx].w);    // dmPelsWidth
+                mem_wr32(c->mem, dm + 176u, kModes[idx].h);    // dmPelsHeight
+                mem_wr32(c->mem, dm + 184u, 60u);              // dmDisplayFrequency
+            } else {
+                memset(c->mem + dm, 0, 156);
+                mem_wr16(c->mem, dm + 36u, 156u);              // dmSize (DEVMODEA)
+                mem_wr32(c->mem, dm + 40u, 0x005C0000u);       // dmFields
+                mem_wr32(c->mem, dm + 104u, kModes[idx].bpp);  // dmBitsPerPel
+                mem_wr32(c->mem, dm + 108u, kModes[idx].w);    // dmPelsWidth
+                mem_wr32(c->mem, dm + 112u, kModes[idx].h);    // dmPelsHeight
+                mem_wr32(c->mem, dm + 120u, 60u);              // dmDisplayFrequency
+            }
+        }
+        ret_stdcall(c, 3, 1u);
+        return true;
+    }
 
-    /* ---- GDI objects the GL device asks for ------------------------ */
-    if (!strcmp(sym, "CreateCompatibleDC")) { ret_stdcall(c, 1, 0x00020001u); return true; }
-    if (!strcmp(sym, "CreateCompatibleBitmap")) { ret_stdcall(c, 3, 0x00020002u); return true; }
-    if (!strcmp(sym, "GetStockObject")) { ret_stdcall(c, 1, 0x00020010u + arg_u32(c, 0)); return true; }
-    if (!strcmp(sym, "SetPixelFormat")) { ret_stdcall(c, 3, 1u); return true; }
-    if (!strcmp(sym, "GetDeviceGammaRamp")) { ret_stdcall(c, 2, 0u); return true; }
-    if (!strcmp(sym, "SetDeviceGammaRamp")) { ret_stdcall(c, 2, 1u); return true; }
-
-    /* ---- clipboard -------------------------------------------------- */
+    /* ---- clipboard & misc USER32 ------------------------------------ */
     if (!strcmp(sym, "OpenClipboard")) { ret_stdcall(c, 1, 1u); return true; }
     if (!strcmp(sym, "CloseClipboard")) { ret_stdcall(c, 0, 1u); return true; }
     if (!strcmp(sym, "EmptyClipboard")) { ret_stdcall(c, 0, 1u); return true; }
     if (!strcmp(sym, "SetClipboardData")) { ret_stdcall(c, 2, arg_u32(c, 1)); return true; }
+    if (!strcmp(sym, "GetClipboardData")) { ret_stdcall(c, 1, 0u); return true; }
+    if (!strcmp(sym, "IsClipboardFormatAvailable")) { ret_stdcall(c, 1, 0u); return true; }
+    if (!strcmp(sym, "SetWindowTextA") || !strcmp(sym, "SetWindowTextW")) { ret_stdcall(c, 2, 1u); return true; }
+    if (!strcmp(sym, "SystemParametersInfoA") || !strcmp(sym, "SystemParametersInfoW")) { ret_stdcall(c, 4, 1u); return true; }
+    if (!strcmp(sym, "MapVirtualKeyA") || !strcmp(sym, "MapVirtualKeyW")) {
+        uint32_t code = arg_u32(c, 0), type = arg_u32(c, 1);
+        uint32_t out = 0;
+        if (type == 2u && code >= 0x20u && code <= 0x7Eu) out = code; // MAPVK_VK_TO_CHAR
+        else out = code;
+        ret_stdcall(c, 2, out);
+        return true;
+    }
     if (!strcmp(sym, "GlobalAlloc")) { ret_stdcall(c, 2, ww_heap_alloc(p, arg_u32(c, 1), true)); return true; }
+    if (!strcmp(sym, "GlobalFree")) { ww_heap_free(p, arg_u32(c, 0)); ret_stdcall(c, 1, 0u); return true; }
     if (!strcmp(sym, "GlobalLock")) { ret_stdcall(c, 1, arg_u32(c, 0)); return true; }
     if (!strcmp(sym, "GlobalUnlock")) { ret_stdcall(c, 1, 0u); return true; }
 
-    /* ---- input method; Android hooks these later -------------------- */
+    /* ---- IMM32 ------------------------------------------------------ */
     if (!strcmp(sym, "ImmGetContext")) { ret_stdcall(c, 1, 0u); return true; }
     if (!strcmp(sym, "ImmReleaseContext")) { ret_stdcall(c, 2, 1u); return true; }
     if (!strcmp(sym, "ImmAssociateContext")) { ret_stdcall(c, 2, 0u); return true; }
 
-    /* ---- console, debug, kernel misc -------------------------------- */
+    /* ---- console, debug, registry, system misc ---------------------- */
     if (!strcmp(sym, "AllocConsole")) { ret_stdcall(c, 0, 1u); return true; }
+    if (!strcmp(sym, "FreeConsole")) { ret_stdcall(c, 0, 1u); return true; }
+    if (!strcmp(sym, "SetConsoleTitleA") || !strcmp(sym, "SetConsoleTitleW")) { ret_stdcall(c, 1, 1u); return true; }
+    if (!strcmp(sym, "ReadConsoleInputA") || !strcmp(sym, "ReadConsoleInputW")) {
+        uint32_t out = arg_u32(c, 3);
+        if (out) mem_wr32(c->mem, out, 0u);
+        ret_stdcall(c, 4, 1u);
+        return true;
+    }
+    if (!strcmp(sym, "CreateSemaphoreA") || !strcmp(sym, "CreateSemaphoreW")) {
+        int32_t init_c = (int32_t)arg_u32(c, 1);
+        int32_t max_c = (int32_t)arg_u32(c, 2);
+        int slot = -1;
+        for (int i = 1; i < WW_MAX_EVENTS; i++) {
+            if (!p->events[i].used) { slot = i; break; }
+        }
+        if (slot < 0) { ret_stdcall(c, 4, 0u); return true; }
+        memset(&p->events[slot], 0, sizeof(WWEventObj));
+        p->events[slot].used = true;
+        p->events[slot].is_semaphore = true;
+        p->events[slot].sem_count = init_c;
+        p->events[slot].sem_max = max_c > 0 ? max_c : 1;
+        ret_stdcall(c, 4, 0x00060000u + (uint32_t)slot);
+        return true;
+    }
+    if (!strcmp(sym, "CreateMutexA") || !strcmp(sym, "CreateMutexW")) {
+        c->last_error = 0u;
+        ret_stdcall(c, 3, 0x00069001u);
+        return true;
+    }
+    if (!strcmp(sym, "CreateProcessA") || !strcmp(sym, "CreateProcessW")) {
+        ret_stdcall(c, 10, 0u);
+        return true;
+    }
     if (!strcmp(sym, "DebugBreak")) { ret_stdcall(c, 0, 0u); return true; }
     if (!strcmp(sym, "GetNumberOfConsoleInputEvents")) {
         uint32_t out = arg_u32(c, 1);
@@ -221,17 +326,74 @@ bool ww2_win32_ext_call(WWProcess* p, const char* sym) {
     }
     if (!strcmp(sym, "FreeLibrary")) { ret_stdcall(c, 1, 1u); return true; }
     if (!strcmp(sym, "ReleaseSemaphore")) {
+        uint32_t h = arg_u32(c, 0);
+        int32_t rel = (int32_t)arg_u32(c, 1);
         uint32_t out = arg_u32(c, 2);
-        if (out) mem_wr32(c->mem, out, arg_u32(c, 1));
+        int32_t prev = 0;
+        if (h > 0x00060000u && h < 0x00060000u + WW_MAX_EVENTS) {
+            WWEventObj* ev = &p->events[h - 0x00060000u];
+            if (ev->used && ev->is_semaphore) {
+                prev = ev->sem_count;
+                ev->sem_count += rel;
+                if (ev->sem_count > ev->sem_max) ev->sem_count = ev->sem_max;
+            }
+        }
+        if (out) mem_wr32(c->mem, out, (uint32_t)prev);
         ret_stdcall(c, 3, 1u);
         return true;
     }
-    if (!strcmp(sym, "TryEnterCriticalSection")) { ret_stdcall(c, 1, 1u); return true; }
     if (!strcmp(sym, "SetProcessAffinityMask")) { ret_stdcall(c, 2, 1u); return true; }
     if (!strcmp(sym, "RegCloseKey")) { ret_stdcall(c, 1, 0u); return true; }
+    if (!strcmp(sym, "RegCreateKeyExA") || !strcmp(sym, "RegCreateKeyExW")) {
+        uint32_t phk = arg_u32(c, 7), pdisp = arg_u32(c, 8);
+        if (phk) mem_wr32(c->mem, phk, 0x00071001u);
+        if (pdisp) mem_wr32(c->mem, pdisp, 1u); // REG_CREATED_NEW_KEY
+        ret_stdcall(c, 9, 0u); // ERROR_SUCCESS
+        return true;
+    }
+    if (!strcmp(sym, "RegSetValueExA") || !strcmp(sym, "RegSetValueExW")) { ret_stdcall(c, 6, 0u); return true; }
+    if (!strcmp(sym, "RegOpenKeyExA") || !strcmp(sym, "RegOpenKeyExW")) { ret_stdcall(c, 5, 2u); return true; }
+    if (!strcmp(sym, "RegQueryValueExA") || !strcmp(sym, "RegQueryValueExW")) { ret_stdcall(c, 6, 2u); return true; }
+    if (!strcmp(sym, "GetVersion")) { ret_stdcall(c, 0, 0x0A280105u); return true; }
+    if (!strcmp(sym, "GlobalMemoryStatus")) {
+        uint32_t st = arg_u32(c, 0);
+        if (st) {
+            mem_wr32(c->mem, st + 0x00, 32u);
+            mem_wr32(c->mem, st + 0x04, 30u);
+            mem_wr32(c->mem, st + 0x08, 512u << 20);
+            mem_wr32(c->mem, st + 0x0C, 256u << 20);
+            mem_wr32(c->mem, st + 0x10, 1024u << 20);
+            mem_wr32(c->mem, st + 0x14, 512u << 20);
+            mem_wr32(c->mem, st + 0x18, 0x7FFFFFFFu);
+            mem_wr32(c->mem, st + 0x1C, 0x7FFFFFFFu);
+        }
+        ret_stdcall(c, 1, 0u);
+        return true;
+    }
+    if (!strcmp(sym, "GetDiskFreeSpaceA")) {
+        const uint32_t spc = arg_u32(c, 1), bps = arg_u32(c, 2);
+        const uint32_t freec = arg_u32(c, 3), totalc = arg_u32(c, 4);
+        if (spc) mem_wr32(c->mem, spc, 64u);
+        if (bps) mem_wr32(c->mem, bps, 512u);
+        if (freec) mem_wr32(c->mem, freec, 2000000u);
+        if (totalc) mem_wr32(c->mem, totalc, 4000000u);
+        ret_stdcall(c, 5, 1u);
+        return true;
+    }
 
-    /* ---- winmm mixing; playback is OpenAL, so report no driver ------ */
+    /* ---- WINMM (timer + no CD/mixer drivers; audio is OpenAL) ------- */
+    if (!strcmp(sym, "timeGetTime")) { ret_stdcall(c, 0, ww_now_ms(p)); return true; }
+    if (!strcmp(sym, "timeBeginPeriod") || !strcmp(sym, "timeEndPeriod")) { ret_stdcall(c, 1, 0u); return true; }
+    if (!strcmp(sym, "timeGetDevCaps")) {
+        uint32_t tc = arg_u32(c, 0);
+        if (tc) { mem_wr32(c->mem, tc + 0u, 1u); mem_wr32(c->mem, tc + 4u, 1000u); }
+        ret_stdcall(c, 2, 0u);
+        return true;
+    }
+    if (!strcmp(sym, "timeSetEvent")) { ret_stdcall(c, 5, 0u); return true; }
+    if (!strcmp(sym, "timeKillEvent")) { ret_stdcall(c, 1, 0u); return true; }
     if (!strcmp(sym, "auxGetNumDevs")) { ret_stdcall(c, 0, 0u); return true; }
+    if (!strcmp(sym, "auxGetDevCapsA") || !strcmp(sym, "auxGetDevCapsW")) { ret_stdcall(c, 3, 2u); return true; }
     if (!strcmp(sym, "auxGetVolume")) {
         uint32_t out = arg_u32(c, 1);
         if (out) mem_wr32(c->mem, out, 0u);
@@ -248,70 +410,38 @@ bool ww2_win32_ext_call(WWProcess* p, const char* sym) {
     }
     if (!strcmp(sym, "mixerClose")) { ret_stdcall(c, 1, 0u); return true; }
     if (!strcmp(sym, "mixerSetControlDetails")) { ret_stdcall(c, 3, 2u); return true; }
-    if (!strcmp(sym, "mciGetErrorStringA")) {
+    if (!strcmp(sym, "mixerGetControlDetailsA") || !strcmp(sym, "mixerGetControlDetailsW")) { ret_stdcall(c, 3, 2u); return true; }
+    if (!strcmp(sym, "mixerGetLineControlsA") || !strcmp(sym, "mixerGetLineControlsW")) { ret_stdcall(c, 3, 2u); return true; }
+    if (!strcmp(sym, "mixerGetLineInfoA") || !strcmp(sym, "mixerGetLineInfoW")) { ret_stdcall(c, 3, 2u); return true; }
+    if (!strcmp(sym, "mciGetErrorStringA") || !strcmp(sym, "mciGetErrorStringW")) {
         write_cstr(c, arg_u32(c, 1), arg_u32(c, 2), "unsupported");
         ret_stdcall(c, 3, 1u);
         return true;
     }
-
-    /* ---- Redbook CD audio and other runtime-probed APIs --------------
-     * Torque installs its own ERROR_CALL_NOT_IMPLEMENTED stub for names it
-     * cannot resolve, and that stub returns 0, which the caller reads as
-     * success. MCI must report a real error so CD audio is disabled instead
-     * of being treated as an opened device with a null name. */
-    if (!strcmp(sym, "mciSendStringA")) {
+    if (!strcmp(sym, "mciSendStringA") || !strcmp(sym, "mciSendStringW")) {
         const uint32_t ret_va = arg_u32(c, 1), cap = arg_u32(c, 2);
         if (ret_va && cap) write_cstr(c, ret_va, cap, "");
         ret_stdcall(c, 4, 288u); /* MCIERR_DEVICE_NOT_INSTALLED */
         return true;
     }
-    if (!strcmp(sym, "mciSendCommandA")) { ret_stdcall(c, 4, 288u); return true; }
-    if (!strcmp(sym, "GetVolumeInformationA")) { ret_stdcall(c, 8, 0u); return true; }
-    if (!strcmp(sym, "SetVolumeLabelA")) { ret_stdcall(c, 2, 0u); return true; }
-    if (!strcmp(sym, "GetLogicalDrives")) { ret_stdcall(c, 0, 0x4u); return true; } /* C: */
-    if (!strcmp(sym, "GetVersion")) { ret_stdcall(c, 0, 0x0A280105u); return true; }
-    if (!strcmp(sym, "GlobalMemoryStatus")) {
-        uint32_t st = arg_u32(c, 0);
-        if (st) {
-            mem_wr32(c->mem, st + 0x00, 32u);           /* dwLength */
-            mem_wr32(c->mem, st + 0x04, 30u);           /* dwMemoryLoad % */
-            mem_wr32(c->mem, st + 0x08, 512u << 20);    /* dwTotalPhys */
-            mem_wr32(c->mem, st + 0x0C, 256u << 20);    /* dwAvailPhys */
-            mem_wr32(c->mem, st + 0x10, 1024u << 20);   /* dwTotalPageFile */
-            mem_wr32(c->mem, st + 0x14, 512u << 20);
-            mem_wr32(c->mem, st + 0x18, 0x7FFFFFFFu);   /* dwTotalVirtual */
-            mem_wr32(c->mem, st + 0x1C, 0x7FFFFFFFu);
-        }
-        ret_stdcall(c, 1, 0u);
-        return true;
-    }
-    if (!strcmp(sym, "GetDiskFreeSpaceA")) {
-        const uint32_t spc = arg_u32(c, 1), bps = arg_u32(c, 2);
-        const uint32_t freec = arg_u32(c, 3), totalc = arg_u32(c, 4);
-        if (spc) mem_wr32(c->mem, spc, 64u);
-        if (bps) mem_wr32(c->mem, bps, 512u);
-        if (freec) mem_wr32(c->mem, freec, 2000000u);
-        if (totalc) mem_wr32(c->mem, totalc, 4000000u);
-        ret_stdcall(c, 5, 1u);
-        return true;
-    }
-    if (!strcmp(sym, "timeSetEvent")) { ret_stdcall(c, 5, 0u); return true; }
-    if (!strcmp(sym, "timeKillEvent")) { ret_stdcall(c, 1, 0u); return true; }
-    if (!strcmp(sym, "waveOutOpen")) { ret_stdcall(c, 6, 6u); return true; } /* MMSYSERR_NODRIVER */
+    if (!strcmp(sym, "mciSendCommandA") || !strcmp(sym, "mciSendCommandW")) { ret_stdcall(c, 4, 288u); return true; }
+    if (!strcmp(sym, "waveOutOpen")) { ret_stdcall(c, 6, 6u); return true; }
     if (!strcmp(sym, "waveOutClose")) { ret_stdcall(c, 1, 0u); return true; }
-    if (!strcmp(sym, "CoCreateInstance")) { ret_stdcall(c, 5, 0x80040154u); return true; } /* CLASSNOTREG */
-    if (!strcmp(sym, "DirectInput8Create")) { ret_stdcall(c, 5, 0x80040154u); return true; }
+    if (!strcmp(sym, "DirectInput8Create") || !strcmp(sym, "DirectDrawCreate") || !strcmp(sym, "DirectSoundCreate")) {
+        ret_stdcall(c, !strcmp(sym, "DirectInput8Create") ? 5u : 3u, 0x80040154u);
+        return true;
+    }
 
-    /* ---- Winsock: single-player, so advertise no network ------------ */
+    /* ---- WSOCK32: non-blocking offline stubs ------------------------ */
     if (!strcmp(sym, "WSAStartup")) {
         uint32_t data = arg_u32(c, 1);
-        if (data) mem_wr16(c->mem, data + 0, 0x0202u); /* wVersion */
+        if (data) mem_wr16(c->mem, data + 0, 0x0202u);
         ret_stdcall(c, 2, 0u);
         return true;
     }
     if (!strcmp(sym, "WSACleanup")) { ret_stdcall(c, 0, 0u); return true; }
-    if (!strcmp(sym, "WSAGetLastError")) { ret_stdcall(c, 0, 10093u); return true; } /* WSANOTINITIALISED */
-    if (!strcmp(sym, "socket")) { ret_stdcall(c, 3, 0xFFFFFFFFu); return true; }     /* INVALID_SOCKET */
+    if (!strcmp(sym, "WSAGetLastError")) { ret_stdcall(c, 0, 10050u); return true; } /* WSAENETDOWN */
+    if (!strcmp(sym, "socket")) { ret_stdcall(c, 3, 0xFFFFFFFFu); return true; }
     if (!strcmp(sym, "bind") || !strcmp(sym, "connect") || !strcmp(sym, "listen") ||
         !strcmp(sym, "setsockopt") || !strcmp(sym, "ioctlsocket") ||
         !strcmp(sym, "WSAAsyncSelect") || !strcmp(sym, "send") || !strcmp(sym, "recv") ||
@@ -323,7 +453,7 @@ bool ww2_win32_ext_call(WWProcess* p, const char* sym) {
         };
         for (unsigned i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
             if (!strcmp(sym, k[i].n)) {
-                ret_stdcall(c, k[i].a, 0xFFFFFFFFu); /* SOCKET_ERROR */
+                ret_stdcall(c, k[i].a, 0xFFFFFFFFu);
                 return true;
             }
         }
@@ -331,11 +461,16 @@ bool ww2_win32_ext_call(WWProcess* p, const char* sym) {
     }
     if (!strcmp(sym, "accept")) { ret_stdcall(c, 3, 0xFFFFFFFFu); return true; }
     if (!strcmp(sym, "closesocket")) { ret_stdcall(c, 1, 0u); return true; }
-    if (!strcmp(sym, "htonl")) { ret_stdcall(c, 1, bswap32(arg_u32(c, 0))); return true; }
-    if (!strcmp(sym, "ntohl")) { ret_stdcall(c, 1, bswap32(arg_u32(c, 0))); return true; }
-    if (!strcmp(sym, "htons")) { ret_stdcall(c, 1, (uint32_t)(((arg_u32(c, 0) & 0xFFu) << 8) | ((arg_u32(c, 0) >> 8) & 0xFFu))); return true; }
-    if (!strcmp(sym, "ntohs")) { ret_stdcall(c, 1, (uint32_t)(((arg_u32(c, 0) & 0xFFu) << 8) | ((arg_u32(c, 0) >> 8) & 0xFFu))); return true; }
-    if (!strcmp(sym, "inet_addr")) { ret_stdcall(c, 1, 0xFFFFFFFFu); return true; } /* INADDR_NONE */
+    if (!strcmp(sym, "htonl") || !strcmp(sym, "ntohl")) {
+        ret_stdcall(c, 1, bswap32(arg_u32(c, 0)));
+        return true;
+    }
+    if (!strcmp(sym, "htons") || !strcmp(sym, "ntohs")) {
+        uint32_t v = arg_u32(c, 0);
+        ret_stdcall(c, 1, ((v & 0xFFu) << 8) | ((v >> 8) & 0xFFu));
+        return true;
+    }
+    if (!strcmp(sym, "inet_addr")) { ret_stdcall(c, 1, 0xFFFFFFFFu); return true; }
     if (!strcmp(sym, "gethostbyname")) { ret_stdcall(c, 1, 0u); return true; }
     if (!strcmp(sym, "WSAAsyncGetHostByName")) { ret_stdcall(c, 5, 0u); return true; }
     if (!strcmp(sym, "WSACancelAsyncRequest")) { ret_stdcall(c, 1, 0u); return true; }
