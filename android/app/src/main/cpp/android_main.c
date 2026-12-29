@@ -455,6 +455,16 @@ static void android_crash_signal_handler(int sig, siginfo_t* si, void* uctx) {
                 pos = crash_append_str(g_crash_report, pos, cap, " ");
                 pos = crash_append_hex(g_crash_report, pos, cap, mem_rd32(c->mem, c->esp + i * 4u), 8);
             }
+            pos = crash_append_str(g_crash_report, pos, cap, "\nbt:");
+            uint32_t bt_found = 0;
+            for (uint32_t i = 0; i < 64u && bt_found < 8u && c->esp + (i + 1u) * 4u <= WW_STACK_TOP; i++) {
+                uint32_t w = mem_rd32(c->mem, c->esp + i * 4u);
+                if (w >= 0x00401000u && w < 0x0078C792u) {
+                    pos = crash_append_str(g_crash_report, pos, cap, " ");
+                    pos = crash_append_hex(g_crash_report, pos, cap, w, 8);
+                    bt_found++;
+                }
+            }
             pos = crash_append_str(g_crash_report, pos, cap, "\n");
         }
     }

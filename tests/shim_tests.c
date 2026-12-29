@@ -201,13 +201,80 @@ static void test_runtime_crash_guards(WWProcess* p) {
     p->exited = false;
     p->last_error[0] = '\0';
 
-    // 3. Exact PE section & heap_next bounds in ww2_hooks_va_readable()
-    CHECK(!ww2_hooks_va_readable(p, 0x00400000u, 4u), "Unmapped PE header 0x400000 rejected");
+    // 3. Exact PE section, TEB, & heap_next bounds in ww2_hooks_va_readable()
+    CHECK(!ww2_hooks_va_readable(p, 0x003FFFFCu, 4u), "Unmapped VA below image base rejected");
+    CHECK(ww2_hooks_va_readable(p, 0x00400000u, 4u),  "Mapped PE header sec[0] 0x400000 accepted");
     CHECK(ww2_hooks_va_readable(p, 0x00401000u, 4u),  ".text start 0x401000 accepted");
     CHECK(!ww2_hooks_va_readable(p, 0x009C7800u, 4u), "Unmapped PE gap 0x9C7800 rejected");
     CHECK(ww2_hooks_va_readable(p, 0x009C8000u, 4u),  ".rsrc start 0x9C8000 accepted");
     CHECK(ww2_hooks_va_readable(p, str_va, 16u),      "Allocated heap ptr accepted");
     CHECK(!ww2_hooks_va_readable(p, p->heap_next + 0x1000u, 4u), "Unallocated VA above heap_next rejected");
+
+    // 4. Universal __RTDynamicCast validator (ww2_rtti_inptr_valid) + bandit-kill repro (*inptr == 1)
+    uint32_t obj_va = ww_heap_alloc(p, 64, true);
+    mem_wr32(p->cpu.mem, obj_va, 0x00000001u); // exact bandit-kill trace: *0x093d90a0 == 0x00000001 -> guest_va=0xfffffffd
+    CHECK(!ww2_rtti_inptr_valid(&p->cpu, 0u), "RTTI rejects NULL inptr");
+    CHECK(!ww2_rtti_inptr_valid(&p->cpu, obj_va), "RTTI rejects *inptr==1 (bandit-kill SIGSEGV repro)");
+    CHECK(!ww2_rtti_inptr_valid(&p->cpu, 0xDEADBEEFu), "RTTI rejects unmapped inptr");
+    CHECK(!ww2_rtti_inptr_valid(&p->cpu, p->heap_next + 0x2000u), "RTTI rejects OOB heap inptr");
+    mem_wr32(p->cpu.mem, obj_va, str_va); // fake vtable in heap (outside .rdata)
+    CHECK(!ww2_rtti_inptr_valid(&p->cpu, obj_va), "RTTI rejects non-.rdata vtable");
+
+    // Synthetic valid .rdata vtable + COL + CHD + .data TD passes validation
+    ww_guest_protect_rw(p, 0x007a9000u, 0x1000u);
+    ww_guest_protect_rw(p, 0x00803000u, 0x1000u);
+    uint32_t fake_vt  = 0x007a975cu; // SLSelectIcon vtable VA
+    uint32_t fake_col = 0x00803504u;
+    uint32_t fake_chd = 0x00803518u;
+    uint32_t fake_td  = 0x00860a3cu;
+    mem_wr32(p->cpu.mem, fake_vt - 4u, fake_col);
+    mem_wr32(p->cpu.mem, fake_col + 0u, 0u);        // signature == 0
+    mem_wr32(p->cpu.mem, fake_col + 4u, 0u);        // offset == 0
+    mem_wr32(p->cpu.mem, fake_col + 8u, 0u);        // cdOffset == 0
+    mem_wr32(p->cpu.mem, fake_col + 12u, fake_td);  // pTypeDescriptor in .data
+    mem_wr32(p->cpu.mem, fake_col + 16u, fake_chd); // pClassDescriptor in .rdata
+    mem_wr32(p->cpu.mem, obj_va, fake_vt);
+    CHECK(ww2_rtti_inptr_valid(&p->cpu, obj_va), "RTTI accepts valid .rdata vtable + COL + CHD + .data TD");
+
+    // 5. CRT SEH read-probe (sub_707ae5 -> ww2_seh_probe_read32)
+    CHECK(ww2_seh_probe_read32(&p->cpu, obj_va) == 1u, "SEH read-probe returns 1 for readable heap ptr");
+    CHECK(ww2_seh_probe_read32(&p->cpu, 0u) == 0u,     "SEH read-probe returns 0 for NULL");
+    CHECK(ww2_seh_probe_read32(&p->cpu, 0xDEADBEEFu) == 0u, "SEH read-probe returns 0 for unmapped ptr");
+
+    // 6. Guarded Interlocked* Win32 shims with NULL pointer (no SIGSEGV)
+    uint32_t delta = 999;
+    uint32_t null_args[2] = { 0u, 42u };
+    CHECK(call_stdcall_thunk(p, "KERNEL32.dll", "InterlockedIncrement", null_args, 1, &delta) == 0u && delta == 0u,
+          "InterlockedIncrement(NULL) safely returns 0");
+    CHECK(call_stdcall_thunk(p, "KERNEL32.dll", "InterlockedDecrement", null_args, 1, &delta) == 0u && delta == 0u,
+          "InterlockedDecrement(NULL) safely returns 0");
+    CHECK(call_stdcall_thunk(p, "KERNEL32.dll", "InterlockedExchange", null_args, 2, &delta) == 0u && delta == 0u,
+          "InterlockedExchange(NULL, 42) safely returns 0");
+
+    // 7. RaiseException decodes MSVC C++ ThrowInfo class name cleanly
+    uint32_t exc_args = ww_heap_alloc(p, 16, true);
+    uint32_t ti_va    = ww_heap_alloc(p, 16, true);
+    uint32_t cta_va   = ww_heap_alloc(p, 16, true);
+    uint32_t ct_va    = ww_heap_alloc(p, 16, true);
+    uint32_t td_va    = ww_heap_alloc(p, 64, true);
+    memcpy(p->cpu.mem + td_va + 8u, ".?AVout_of_range@std@@", 23);
+    mem_wr32(p->cpu.mem, ct_va + 4u, td_va);
+    mem_wr32(p->cpu.mem, cta_va + 4u, ct_va);
+    mem_wr32(p->cpu.mem, ti_va + 12u, cta_va);
+    mem_wr32(p->cpu.mem, exc_args + 8u, ti_va);
+    p->exit_jb_valid = true;
+    p->exited = false;
+    p->last_error[0] = '\0';
+    if (setjmp(p->exit_jb) == 0) {
+        uint32_t r_args[4] = { 0xE06D7363u, 1u, 3u, exc_args };
+        call_stdcall_thunk(p, "KERNEL32.dll", "RaiseException", r_args, 4, &delta);
+        CHECK(false, "RaiseException must trap cleanly");
+    }
+    p->exit_jb_valid = false;
+    CHECK(p->exited && strstr(p->last_error, ".?AVout_of_range@std@@") != NULL,
+          "RaiseException(0xE06D7363) decodes MSVC C++ exception class name");
+    p->exited = false;
+    p->last_error[0] = '\0';
 }
 
 static void test_gl_and_al_abi(WWProcess* p) {

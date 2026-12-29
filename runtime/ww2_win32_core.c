@@ -622,6 +622,7 @@ WWFileHandle* get_file(WWProcess* p, uint32_t h) {
 }
 
 static void fill_find_data_a(CpuContext* c, uint32_t fd_va, const char* name, bool is_dir, uint32_t sz) {
+    if (!ww2_guest_va_readable_ctx(c, fd_va, 320u)) return;
     memset(c->mem + fd_va, 0, 320);
     mem_wr32(c->mem, fd_va + 0u, is_dir ? 0x10u : 0x80u);
     mem_wr32(c->mem, fd_va + 32u, sz);
@@ -629,6 +630,7 @@ static void fill_find_data_a(CpuContext* c, uint32_t fd_va, const char* name, bo
 }
 
 static void fill_find_data_w(CpuContext* c, uint32_t fd_va, const char* name, bool is_dir, uint32_t sz) {
+    if (!ww2_guest_va_readable_ctx(c, fd_va, 592u)) return;
     memset(c->mem + fd_va, 0, 592);
     mem_wr32(c->mem, fd_va + 0u, is_dir ? 0x10u : 0x80u);
     mem_wr32(c->mem, fd_va + 32u, sz);
@@ -761,24 +763,25 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
         if (!strcmp(sym, "ReadFile")) {
             WWFileHandle* fh = get_file(p, arg_u32(c, 0));
             uint32_t buf_va = arg_u32(c, 1), nbytes = arg_u32(c, 2), out_va = arg_u32(c, 3);
-            if (!fh) { ret_stdcall(c, 5, 0u); return true; }
+            if (!fh || (nbytes && !ww2_hooks_va_readable(p, buf_va, nbytes))) { ret_stdcall(c, 5, 0u); return true; }
             size_t got = nbytes ? fread(c->mem + buf_va, 1, nbytes, fh->fp) : 0;
-            if (out_va) mem_wr32(c->mem, out_va, (uint32_t)got);
+            if (out_va && ww2_hooks_va_readable(p, out_va, 4u)) mem_wr32(c->mem, out_va, (uint32_t)got);
             ret_stdcall(c, 5, 1u);
             return true;
         }
         if (!strcmp(sym, "WriteFile")) {
             uint32_t h = arg_u32(c, 0), buf_va = arg_u32(c, 1), nbytes = arg_u32(c, 2), out_va = arg_u32(c, 3);
+            if (nbytes && !ww2_hooks_va_readable(p, buf_va, nbytes)) { ret_stdcall(c, 5, 0u); return true; }
             if (h == 0xFFFFFFF5u || h == 0xFFFFFFF4u) {
                 if (nbytes) fwrite(c->mem + buf_va, 1, nbytes, stderr);
-                if (out_va) mem_wr32(c->mem, out_va, nbytes);
+                if (out_va && ww2_hooks_va_readable(p, out_va, 4u)) mem_wr32(c->mem, out_va, nbytes);
                 ret_stdcall(c, 5, 1u);
                 return true;
             }
             WWFileHandle* fh = get_file(p, h);
             if (!fh) { ret_stdcall(c, 5, 0u); return true; }
             size_t put = nbytes ? fwrite(c->mem + buf_va, 1, nbytes, fh->fp) : 0;
-            if (out_va) mem_wr32(c->mem, out_va, (uint32_t)put);
+            if (out_va && ww2_hooks_va_readable(p, out_va, 4u)) mem_wr32(c->mem, out_va, (uint32_t)put);
             ret_stdcall(c, 5, 1u);
             return true;
         }
@@ -1058,7 +1061,7 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
         }
         if (!strcmp(sym, "GetTimeZoneInformation")) {
             uint32_t va = arg_u32(c, 0);
-            if (va) memset(c->mem + va, 0, 172);
+            if (ww2_hooks_va_readable(p, va, 172u)) memset(c->mem + va, 0, 172);
             ret_stdcall(c, 1, 0u);
             return true;
         }
@@ -1073,6 +1076,7 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
         if (!strcmp(sym, "TryEnterCriticalSection")) { ret_stdcall(c, 1, 1u); return true; }
         if (!strcmp(sym, "InterlockedIncrement")) {
             uint32_t va = arg_u32(c, 0);
+            if (!ww2_hooks_va_readable(p, va, 4u)) { ret_stdcall(c, 1, 0u); return true; }
             uint32_t v = mem_rd32(c->mem, va) + 1u;
             mem_wr32(c->mem, va, v);
             ret_stdcall(c, 1, v);
@@ -1080,6 +1084,7 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
         }
         if (!strcmp(sym, "InterlockedDecrement")) {
             uint32_t va = arg_u32(c, 0);
+            if (!ww2_hooks_va_readable(p, va, 4u)) { ret_stdcall(c, 1, 0u); return true; }
             uint32_t v = mem_rd32(c->mem, va) - 1u;
             mem_wr32(c->mem, va, v);
             ret_stdcall(c, 1, v);
@@ -1087,6 +1092,7 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
         }
         if (!strcmp(sym, "InterlockedExchange")) {
             uint32_t va = arg_u32(c, 0), nv = arg_u32(c, 1);
+            if (!ww2_hooks_va_readable(p, va, 4u)) { ret_stdcall(c, 2, 0u); return true; }
             uint32_t ov = mem_rd32(c->mem, va);
             mem_wr32(c->mem, va, nv);
             ret_stdcall(c, 2, ov);
@@ -1523,9 +1529,34 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
         }
         if (!strcmp(sym, "RaiseException")) {
             uint32_t code = arg_u32(c, 0);
-            char msg[128];
-            snprintf(msg, sizeof(msg), "Guest RaiseException(code=0x%08x)", code);
-            recomp_unimplemented(c, 0, msg);
+            uint32_t nargs = arg_u32(c, 2);
+            uint32_t args_va = arg_u32(c, 3);
+            uint32_t caller_va = ww2_hooks_va_readable(p, c->esp, 4u) ? mem_rd32(c->mem, c->esp) : 0u;
+            char cxx_name[96] = "";
+            if (code == 0xE06D7363u && nargs >= 3u && ww2_hooks_va_readable(p, args_va, 12u)) {
+                uint32_t ti = mem_rd32(c->mem, args_va + 8u);
+                if (ww2_hooks_va_readable(p, ti, 16u)) {
+                    uint32_t cta = mem_rd32(c->mem, ti + 12u);
+                    if (ww2_hooks_va_readable(p, cta, 8u)) {
+                        uint32_t ct = mem_rd32(c->mem, cta + 4u);
+                        if (ww2_hooks_va_readable(p, ct, 8u)) {
+                            uint32_t td = mem_rd32(c->mem, ct + 4u);
+                            if (ww2_hooks_va_readable(p, td + 8u, 4u)) {
+                                read_cstr(c, td + 8u, cxx_name, sizeof(cxx_name));
+                            }
+                        }
+                    }
+                }
+            }
+            char msg[192];
+            if (cxx_name[0]) {
+                snprintf(msg, sizeof(msg), "Guest C++ exception %s (code=0x%08x caller=0x%08x)",
+                         cxx_name, code, caller_va);
+            } else {
+                snprintf(msg, sizeof(msg), "Guest RaiseException(code=0x%08x caller=0x%08x)",
+                         code, caller_va);
+            }
+            recomp_unimplemented(c, caller_va, msg);
             return true;
         }
         if (!strcmp(sym, "RtlUnwind")) { ret_stdcall(c, 4, 0u); return true; }
@@ -1705,7 +1736,7 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
         }
         if (!strcmp(sym, "GetKeyboardState")) {
             uint32_t dst = arg_u32(c, 0);
-            if (dst) {
+            if (ww2_hooks_va_readable(p, dst, 256u)) {
                 pthread_mutex_lock(&g_msg_lock);
                 memcpy(c->mem + dst, p->key_state, 256);
                 pthread_mutex_unlock(&g_msg_lock);

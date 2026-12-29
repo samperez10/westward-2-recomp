@@ -118,6 +118,9 @@ void recomp_import_call(CpuContext* ctx, uint32_t iat_va, const char* dll, const
 void recomp_unimplemented(CpuContext* ctx, uint32_t va, const char* msg);
 void recomp_cpuid(CpuContext* ctx);
 bool recomp_cheat_hook(CpuContext* ctx, uint32_t va, void (*orig)(CpuContext*));
+bool ww2_rtti_inptr_valid(CpuContext* ctx, uint32_t inptr);
+uint32_t ww2_seh_probe_read32(CpuContext* ctx, uint32_t va);
+bool ww2_guest_va_readable_ctx(const CpuContext* ctx, uint32_t va, uint32_t sz);
 
 static inline void guest_save_jump(CpuContext* ctx, GuestJump* site, uint32_t env, uint32_t resume) {
     GuestJump** link = &ctx->jumps;

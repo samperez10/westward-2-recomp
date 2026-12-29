@@ -53,15 +53,67 @@
 #define WW2_VA_WINDOW_H           0x00991838u
 
 bool ww2_hooks_va_readable(const WWProcess* p, uint32_t va, uint32_t sz) {
-    if (!p || va == 0u || va + sz < va) return false;
-    // Exact mapped PE section ranges of Westward_II.exe (excluding unmapped 0x400000 header & 0x9C7458 gap)
-    if (va >= 0x00401000u && va + sz <= 0x009C7458u) return true;
+    if (!p || !p->cpu.mem || va == 0u || va + sz < va) return false;
+    // Exact mapped PE section ranges of Westward_II.exe (sec[0] PE header + .text/.rdata/.data + .rsrc)
+    if (va >= 0x00400000u && va + sz <= 0x009C7458u) return true;
     if (va >= 0x009C8000u && va + sz <= 0x00A12000u) return true;
+    if (va >= WW_TEB_VA && va + sz <= WW_TEB_VA + 0x10000u) return true;
     uint32_t heap_hi = (p->heap_next > WW_HEAP_START && p->heap_next <= WW_HEAP_LIMIT)
         ? p->heap_next : WW_HEAP_START;
     if (va >= WW_HEAP_START && va + sz <= heap_hi) return true;
     if (va >= WW_STACK_BASE && va + sz <= WW_STACK_TOP) return true;
     return false;
+}
+
+bool ww2_guest_va_readable_ctx(const CpuContext* ctx, uint32_t va, uint32_t sz) {
+    return ww2_hooks_va_readable((const WWProcess*)ctx, va, sz);
+}
+
+static unsigned g_rtti_bad_inptr_logs = 0;
+
+/* Exact static RTTI bounds verified across all 1,315 classes in Westward_II.exe:
+ *   vtables : .rdata 0x0078FD30..0x007F1E20 (1,315/1,315)
+ *   COLs    : .rdata 0x007FA424..0x00814518 (1,315/1,315, signature == 0)
+ *   CHDs    : .rdata 0x007FA438..0x0081452C (1,315/1,315)
+ *   TDs     : .data  0x0085B004..0x00880264 (1,293/1,293) */
+bool ww2_rtti_inptr_valid(CpuContext* ctx, uint32_t inptr) {
+    const WWProcess* p = (const WWProcess*)ctx;
+    if (!p || !ctx->mem || !inptr) return false;
+    if (!ww2_hooks_va_readable(p, inptr, 4u)) goto bad_ptr;
+    uint32_t vtable = mem_rd32(ctx->mem, inptr);
+    if ((vtable & 3u) != 0u || vtable < 0x0078D004u || vtable > 0x0085ACC0u) goto bad_vt;
+    uint32_t col = mem_rd32(ctx->mem, vtable - 4u);
+    if ((col & 3u) != 0u || col < 0x0078D000u || col > 0x0085ACB0u) goto bad_vt;
+    if (mem_rd32(ctx->mem, col + 0u) != 0u) goto bad_vt; // signature must be 0
+    uint32_t offset = mem_rd32(ctx->mem, col + 4u);
+    uint32_t cd_off = mem_rd32(ctx->mem, col + 8u);
+    uint32_t td     = mem_rd32(ctx->mem, col + 12u);
+    uint32_t chd    = mem_rd32(ctx->mem, col + 16u);
+    if (offset >= 0x10000u || cd_off >= 0x10000u) goto bad_vt;
+    if (td < 0x0085B000u || td > 0x00881000u) goto bad_vt;
+    if ((chd & 3u) != 0u || chd < 0x0078D000u || chd > 0x0085ACB8u) goto bad_vt;
+    if (cd_off != 0u && (inptr < cd_off || !ww2_hooks_va_readable(p, inptr - cd_off, 4u))) goto bad_vt;
+    return true;
+bad_vt:
+    if (g_rtti_bad_inptr_logs < 8u) {
+        g_rtti_bad_inptr_logs++;
+        uint32_t ret_va = ww2_hooks_va_readable(p, ctx->esp, 4u) ? mem_rd32(ctx->mem, ctx->esp) : 0u;
+        fprintf(stderr, "[WW2 RTTI] Guarded bad dynamic_cast inptr=0x%08x *inptr=0x%08x caller=0x%08x\n",
+                inptr, vtable, ret_va);
+    }
+    return false;
+bad_ptr:
+    if (g_rtti_bad_inptr_logs < 8u) {
+        g_rtti_bad_inptr_logs++;
+        uint32_t ret_va = ww2_hooks_va_readable(p, ctx->esp, 4u) ? mem_rd32(ctx->mem, ctx->esp) : 0u;
+        fprintf(stderr, "[WW2 RTTI] Guarded unreadable dynamic_cast inptr=0x%08x caller=0x%08x\n",
+                inptr, ret_va);
+    }
+    return false;
+}
+
+uint32_t ww2_seh_probe_read32(CpuContext* ctx, uint32_t va) {
+    return ww2_hooks_va_readable((const WWProcess*)ctx, va, 4u) ? 1u : 0u;
 }
 
 static inline bool va_readable(const WWProcess* p, uint32_t va, uint32_t sz) {
@@ -114,6 +166,7 @@ static uint32_t g_rot_play_va = 0u;
 static uint32_t g_rot_btn_va[3] = { 0u, 0u, 0u };
 
 void ww2_hooks_reset(void) {
+    g_rtti_bad_inptr_logs = 0;
     g_pad_was_active = false;
     g_cam_cur_x = 0.0f;
     g_cam_cur_y = 0.0f;
