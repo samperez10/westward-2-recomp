@@ -3,9 +3,9 @@ name: Host lift, build and CTests
 on:
   push:
     branches: [master, main]
-    paths-ignore: ['**/*.md', 'docs/**', 'reference/**']
+    paths-ignore: ['README.md', '**/*.md', 'docs/**', 'reference/**']
   pull_request:
-    paths-ignore: ['**/*.md', 'docs/**', 'reference/**']
+    paths-ignore: ['README.md', '**/*.md', 'docs/**', 'reference/**']
   workflow_dispatch:
 
 jobs:

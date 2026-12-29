@@ -1,56 +1,55 @@
-# westward-2-recomp
+# Westward II: Heroes of the Frontier for Android
 
-Static recompilation of **Westward II: Heroes of the Frontier** (Sandlot Games,
-2008) to a native ARM64 Android port.
+Native **Android ARM64** port of **Westward II: Heroes of the Frontier** (2008, Sandlot Games), built for smooth touch play with full 3D visuals, original soundtrack and 3D OpenAL audio, all **6 official free Sandbox maps**, simultaneous 3D RTS touch controls, automatic soft keyboard support, and a right-edge Quick Menu.
 
-Status: **scaffolding only.** Nothing has been lifted yet. The retail data and
-the lifted C are deliberately absent from git.
+> **[Download Latest Android APK (`arm64-v8a`)](https://github.com/samperez10/westward-2-recomp/releases/tag/latest-apk)**
 
-## What this is not
+---
 
-This is not a copy of `westward-recomp` (Westward 1). The two games share a
-publisher and nothing else:
+## Preview
 
-| | Westward 1 | Westward 2 |
-|---|---|---|
-| Engine | in-house C++ | **Torque Game Engine** |
-| Renderer | GapiDraw 2.04 (`gd204.dll`) | **OpenGL 1.x**, via `opengl2d3d.dll` |
-| Audio | BASS | **OpenAL32** |
-| Logic | compiled into the exe | TorqueScript, compiled to `.dso` |
-| Packing | SecuROM 7 PA + LZMA repack | **none — plain PE32** |
-| exe | 5,596,160 bytes, packed | 5,029,888 bytes, ready to lift |
+| 3D Main Menu | Town Gameplay |
+| :---: | :---: |
+| <img src="docs/screenshots/main_menu.jpg" alt="Westward II Android 3D Main Menu" height="220" /> | <img src="docs/screenshots/town_gameplay.jpg" alt="Westward II Android 3D Town Gameplay" height="220" /> |
 
-So the Westward 1 pipeline does not carry over. There is no de-SecuROM step,
-and the renderer shim is a completely different job.
+---
 
-## Layout
+## Features
 
-```
-docs/target.md      measured facts about the retail build (hashes, sizes, imports)
-docs/plan.md        phases, and the one architectural fork to decide first
-docs/lessons-from-westward-1.md   what to build in from day one
-tools/              lift driver + helpers copied from Westward 1 (partly reusable)
-runtime/            the Win32/GL/AL shim - empty, see runtime/README.md
-reference/ww1/      Westward 1's runtime, host harness, Android app and CI,
-                    kept read-only as a pattern library. Not built.
-```
+- **Full Retail Content + 6 Free Sandbox Levels:** Complete frontier campaign across all heroes, towns, quests, and buildings, plus all 6 official bonus Sandbox maps (*Lone Star Loop*, *Ponderosa Prairie*, *Rattle Ridge*, *Snake River*, *Split Springs*, *Talon Rapids*).
+- **Hardware 3D Graphics & Original Audio:** Crisp `1024×768` 3D rendering via hardware GLES2 with `FIT 4:3` (default, non-stretched) or `FILL` display modes, full OGG/WAV music and 3D positional audio, and seamless background/resume recovery.
+- **Simultaneous 3D RTS Touch Controls:** Pan smoothly with the left-thumb **360° Compass Camera Pad** while tapping or lasso-selecting units at the same time—shown strictly during active town gameplay (never on intro logos, Main Menu, or modal dialogs).
+- **Smart Keyboard & Native Dialogs:** Android soft keyboard opens automatically on editable text fields (panning the screen so input stays visible), and alerts bridge to native Android dialogs.
+- **Minimal Right-Edge Quick Menu (`‹`):** Auto-hiding drawer for `Display: FIT 4:3 / FILL`, `Touch Pad: ON / OFF`, `Audio: ON / MUTED`, `FPS Counter`, `Controls & Help`, `Menu / Back (ESC)`, and `Exit Game`.
+- **USB / Bluetooth Mouse & Keyboard Support:** Full 1:1 pointer hover, left/right click, scroll-wheel zoom, and PC hotkeys (`WASD`/Arrows, `Space`+Drag rotate, `R` rotate building, `B` build menu, `F1`–`F6`).
 
-## Quick start
+---
 
-```bash
-# 1. validate your own retail copy and print its manifest
-python3 tools/verify_assets.py --dir "/path/to/Westward II - Heroes of the Frontier"
+## Controls
 
-# 2. lift (not written yet - see docs/plan.md phase 1)
-python3 tools/ww2_lift.py Westward_II.exe -o generated
+### Menus & Dialogs
+- **Tap** buttons, hero cards, and dialog prompts directly.
+- **Editable Fields:** Soft keyboard opens and closes automatically.
+- **Android Back:** Dismisses keyboard/drawer, sends `ESC` in-game, or confirms exit on the Main Menu.
 
-# 3. build
-cmake -B build -DWW_ASSETS="/path/to/Westward II - Heroes of the Frontier"
-cmake --build build -j
-```
+### Town Gameplay
+- **1-Finger Tap / Drag:** Select heroes, settlers, buildings, or HUD buttons; drag to lasso-select groups.
+- **Left-Thumb 360° Compass Pad:** Smooth analog camera panning completely independent of the touch pointer.
+- **2-Finger Pinch:** Zoom 3D camera in and out.
+- **2-Finger Drag:** Free 3D camera orbit / rotation.
+- **2-Finger Quick Tap:** Right-Click (cancel placement / secondary command).
+- **Right Action Buttons:** **`HERO`** (`F1`), **`ROT`** (`R` to rotate 3D buildings), **`SHIFT`** (multi-select / queue commands), and **`R-CLK`** (Right-Click / cancel).
 
-## Legal
+---
 
-No retail file is tracked here: no `*.exe`, `*.dll`, `*.ww2`, `*.data`, no
-lifted C, no generated image. Building requires your own copy of the game.
-Do not publish a release containing retail assets.
+## Download & Install
+
+1. Download **`westward2-arm64.apk`** from the [latest release](https://github.com/samperez10/westward-2-recomp/releases/tag/latest-apk).
+2. Install on any **Android ARM64 (`arm64-v8a`)** device (Android 8.0+).
+3. Launch and play—no extra files or emulators required.
+
+---
+
+## Legal / Assets Notice
+
+This repository contains **zero** copyrighted retail game files (`*.exe`, `*.dll`, `*.ww2`, `*.data`, `*.dso`). Building from source requires your own legally owned Windows copy of *Westward II: Heroes of the Frontier*.
