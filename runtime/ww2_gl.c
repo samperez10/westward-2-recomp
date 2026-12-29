@@ -509,7 +509,14 @@ GL_FN(w_glPopAttrib)    { glPopAttrib(); RET(0); }
 GL_FN(w_glPushClientAttrib) { glPushClientAttrib((GLbitfield)U(0)); RET(1); }
 GL_FN(w_glPopClientAttrib)  { glPopClientAttrib(); RET(0); }
 GL_FN(w_glFlush)        { glFlush(); RET(0); }
-GL_FN(w_glFinish)       { glFinish(); RET(0); }
+GL_FN(w_glFinish) {
+#ifdef WW_ANDROID_APP
+    glFlush();
+#else
+    glFinish();
+#endif
+    RET(0);
+}
 GL_FN(w_glDrawBuffer)   { (void)p; RET(1); /* Keep FBO color attachment 0 bound */ }
 GL_FN(w_glReadBuffer)   { (void)p; RET(1); }
 GL_FN(w_glRenderMode)   { RETV(1, glRenderMode(A(0))); }

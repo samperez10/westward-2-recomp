@@ -174,32 +174,74 @@ typedef struct {
     WWVfsEntry* entries;
     size_t count;
     size_t cap;
+    // In-memory index of save_dir contents (eliminates per-lookup opendir/stat flash storm!)
+    WWVfsEntry* save_entries;
+    size_t save_count;
+    size_t save_cap;
+    bool save_dirty;
 } WWVfsIndex;
 
-static void vfs_index_add(WWVfsIndex* idx, const char* rel, const char* real_path, bool is_dir, uint32_t size) {
+static void vfs_free_list(WWVfsEntry* arr, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        free(arr[i].key_lower);
+        free(arr[i].real_path);
+    }
+    free(arr);
+}
+
+static void vfs_list_add(WWVfsEntry** entries, size_t* count, size_t* cap,
+                         const char* rel, const char* real_path, bool is_dir, uint32_t size) {
     char low[512];
     str_to_lower(rel, low, sizeof(low));
-    // Avoid duplicates when adding virtual parent directories
-    for (size_t i = 0; i < idx->count; i++) {
-        if (strcmp(idx->entries[i].key_lower, low) == 0) {
-            if (!is_dir && idx->entries[i].is_dir) continue;
-            free(idx->entries[i].real_path);
-            idx->entries[i].real_path = strdup(real_path);
-            idx->entries[i].is_dir = is_dir;
-            idx->entries[i].size = size;
+    for (size_t i = 0; i < *count; i++) {
+        if (strcmp((*entries)[i].key_lower, low) == 0) {
+            if (!is_dir && (*entries)[i].is_dir) continue;
+            free((*entries)[i].real_path);
+            (*entries)[i].real_path = strdup(real_path);
+            (*entries)[i].is_dir = is_dir;
+            (*entries)[i].size = size;
             return;
         }
     }
-    if (idx->count == idx->cap) {
-        size_t ncap = idx->cap ? idx->cap * 2 : 256;
-        idx->entries = (WWVfsEntry*)realloc(idx->entries, ncap * sizeof(WWVfsEntry));
-        idx->cap = ncap;
+    if (*count == *cap) {
+        size_t ncap = *cap ? (*cap) * 2 : 64;
+        *entries = (WWVfsEntry*)realloc(*entries, ncap * sizeof(WWVfsEntry));
+        *cap = ncap;
     }
-    idx->entries[idx->count].key_lower = strdup(low);
-    idx->entries[idx->count].real_path = strdup(real_path);
-    idx->entries[idx->count].is_dir = is_dir;
-    idx->entries[idx->count].size = size;
-    idx->count++;
+    (*entries)[*count].key_lower = strdup(low);
+    (*entries)[*count].real_path = strdup(real_path);
+    (*entries)[*count].is_dir = is_dir;
+    (*entries)[*count].size = size;
+    (*count)++;
+}
+
+static void vfs_index_add(WWVfsIndex* idx, const char* rel, const char* real_path, bool is_dir, uint32_t size) {
+    vfs_list_add(&idx->entries, &idx->count, &idx->cap, rel, real_path, is_dir, size);
+}
+
+static void vfs_scan_save_dir_rec(WWVfsIndex* idx, const char* base_dir, const char* rel_prefix) {
+    char dir_path[1024];
+    if (rel_prefix[0]) snprintf(dir_path, sizeof(dir_path), "%s/%s", base_dir, rel_prefix);
+    else snprintf(dir_path, sizeof(dir_path), "%s", base_dir);
+    DIR* d = opendir(dir_path);
+    if (!d) return;
+    struct dirent* de;
+    while ((de = readdir(d)) != NULL) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        char full[1024], rel[512];
+        snprintf(full, sizeof(full), "%s/%s", dir_path, de->d_name);
+        if (rel_prefix[0]) snprintf(rel, sizeof(rel), "%s/%s", rel_prefix, de->d_name);
+        else snprintf(rel, sizeof(rel), "%s", de->d_name);
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            vfs_list_add(&idx->save_entries, &idx->save_count, &idx->save_cap, rel, full, true, 0);
+            vfs_scan_save_dir_rec(idx, base_dir, rel);
+        } else {
+            vfs_list_add(&idx->save_entries, &idx->save_count, &idx->save_cap, rel, full, false, (uint32_t)st.st_size);
+        }
+    }
+    closedir(d);
 }
 
 static void vfs_ensure_parent_dirs(WWVfsIndex* idx, const char* rel) {
@@ -243,17 +285,45 @@ static int vfs_entry_cmp(const void* a, const void* b) {
     return strcmp(((const WWVfsEntry*)a)->key_lower, ((const WWVfsEntry*)b)->key_lower);
 }
 
-static const WWVfsEntry* vfs_find_entry(const WWVfsIndex* idx, const char* rel_lower) {
-    if (!idx || !idx->count) return NULL;
-    size_t lo = 0, hi = idx->count;
+static const WWVfsEntry* vfs_find_in_list(const WWVfsEntry* arr, size_t count, const char* rel_lower) {
+    if (!arr || !count) return NULL;
+    size_t lo = 0, hi = count;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
-        int c = strcmp(idx->entries[mid].key_lower, rel_lower);
-        if (c == 0) return &idx->entries[mid];
+        int c = strcmp(arr[mid].key_lower, rel_lower);
+        if (c == 0) return &arr[mid];
         if (c < 0) lo = mid + 1;
         else hi = mid;
     }
     return NULL;
+}
+
+static const WWVfsEntry* vfs_find_entry(const WWVfsIndex* idx, const char* rel_lower) {
+    if (!idx) return NULL;
+    return vfs_find_in_list(idx->entries, idx->count, rel_lower);
+}
+
+static void vfs_refresh_save_index(WWProcess* p, WWVfsIndex* idx) {
+    if (!idx || !p->save_dir[0]) return;
+    vfs_free_list(idx->save_entries, idx->save_count);
+    idx->save_entries = NULL;
+    idx->save_count = 0;
+    idx->save_cap = 0;
+    vfs_scan_save_dir_rec(idx, p->save_dir, "");
+    if (idx->save_count > 1) qsort(idx->save_entries, idx->save_count, sizeof(WWVfsEntry), vfs_entry_cmp);
+    idx->save_dirty = false;
+}
+
+static const WWVfsEntry* vfs_find_save_entry(WWProcess* p, const char* rel_lower) {
+    WWVfsIndex* idx = (WWVfsIndex*)p->vfs_index;
+    if (!idx || !p->save_dir[0]) return NULL;
+    if (idx->save_dirty) vfs_refresh_save_index(p, idx);
+    return vfs_find_in_list(idx->save_entries, idx->save_count, rel_lower);
+}
+
+static inline void vfs_mark_save_dirty(WWProcess* p) {
+    WWVfsIndex* idx = (WWVfsIndex*)p->vfs_index;
+    if (idx) idx->save_dirty = true;
 }
 
 static bool vfs_normalize_path(const WWProcess* p, const char* win_path, char* out_rel, size_t cap, bool* out_is_save) {
@@ -437,19 +507,19 @@ bool ww_vfs_init(WWProcess* p) {
         }
     }
     if (idx->count > 1) qsort(idx->entries, idx->count, sizeof(WWVfsEntry), vfs_entry_cmp);
+    idx->save_dirty = true;
     p->vfs_index = idx;
-    VFS_LOG("Indexed %zu VFS entries (assets=%s, save=%s)", idx->count, p->assets_dir, p->save_dir);
+    vfs_refresh_save_index(p, idx);
+    VFS_LOG("Indexed %zu VFS entries + %zu save entries (assets=%s, save=%s)",
+            idx->count, idx->save_count, p->assets_dir, p->save_dir);
     return true;
 }
 
 void ww_vfs_shutdown(WWProcess* p) {
     WWVfsIndex* idx = (WWVfsIndex*)p->vfs_index;
     if (!idx) return;
-    for (size_t i = 0; i < idx->count; i++) {
-        free(idx->entries[i].key_lower);
-        free(idx->entries[i].real_path);
-    }
-    free(idx->entries);
+    vfs_free_list(idx->entries, idx->count);
+    vfs_free_list(idx->save_entries, idx->save_count);
     free(idx);
     p->vfs_index = NULL;
 }
@@ -500,22 +570,28 @@ FILE* ww_vfs_open_read(WWProcess* p, const char* win_path, size_t* out_size) {
     bool is_save = false;
     if (!vfs_normalize_path(p, win_path, rel, sizeof(rel), &is_save)) return NULL;
 
-    // 1. Check writable save_dir first (overrides read-only assets if saved)
-    char save_path[1024];
-    if (p->save_dir[0] && rel[0] && vfs_find_in_save_ci(p->save_dir, rel, save_path, sizeof(save_path))) {
-        struct stat st;
-        if (stat(save_path, &st) == 0 && !S_ISDIR(st.st_mode)) {
-            FILE* f = fopen(save_path, "rb");
+    char low[512];
+    str_to_lower(rel, low, sizeof(low));
+
+    // 1. Check in-memory save_dir index first (O(log N) RAM, zero flash opendir/stat syscalls!)
+    if (rel[0]) {
+        const WWVfsEntry* se = vfs_find_save_entry(p, low);
+        if (se && !se->is_dir) {
+            FILE* f = fopen(se->real_path, "rb");
             if (f) {
-                if (out_size) *out_size = (size_t)st.st_size;
+                if (out_size) {
+                    fseek(f, 0, SEEK_END);
+                    long sz = ftell(f);
+                    fseek(f, 0, SEEK_SET);
+                    *out_size = sz > 0 ? (size_t)sz : 0;
+                }
+                atomic_fetch_add(&p->vfs_io_ops, 1);
                 return f;
             }
         }
     }
 
     // 2. Look up in indexed read-only game assets (case-insensitive)
-    char low[512];
-    str_to_lower(rel, low, sizeof(low));
     const WWVfsEntry* e = vfs_find_entry((const WWVfsIndex*)p->vfs_index, low);
     if (p->trace_vfs) {
         fprintf(stderr, "[VFS] open_read('%s') -> rel='%s' %s (sz=%u)\n",
@@ -553,6 +629,7 @@ FILE* ww_vfs_open_write(WWProcess* p, const char* win_path, bool create_always, 
         if (!vfs_mkdir_p(host)) return NULL;
         *slash = '/';
     }
+    vfs_mark_save_dirty(p);
     if (append) return fopen(host, "a+b");
     if (create_always) return fopen(host, "w+b");
     FILE* f = fopen(host, "r+b");
@@ -584,16 +661,13 @@ bool ww_vfs_exists(WWProcess* p, const char* win_path, bool* is_dir) {
         if (is_dir) *is_dir = true;
         return true;
     }
-    char save_path[1024];
-    if (p->save_dir[0] && vfs_find_in_save_ci(p->save_dir, rel, save_path, sizeof(save_path))) {
-        struct stat st;
-        if (stat(save_path, &st) == 0) {
-            if (is_dir) *is_dir = S_ISDIR(st.st_mode);
-            return true;
-        }
-    }
     char low[512];
     str_to_lower(rel, low, sizeof(low));
+    const WWVfsEntry* se = vfs_find_save_entry(p, low);
+    if (se) {
+        if (is_dir) *is_dir = se->is_dir;
+        return true;
+    }
     const WWVfsEntry* e = vfs_find_entry((const WWVfsIndex*)p->vfs_index, low);
     if (e) {
         if (is_dir) *is_dir = e->is_dir;
@@ -605,20 +679,26 @@ bool ww_vfs_exists(WWProcess* p, const char* win_path, bool* is_dir) {
 bool ww_vfs_mkdir(WWProcess* p, const char* win_path) {
     char host[1024];
     ww_vfs_resolve_writable(p, win_path, host, sizeof(host));
-    return vfs_mkdir_p(host);
+    bool ok = vfs_mkdir_p(host);
+    if (ok) vfs_mark_save_dirty(p);
+    return ok;
 }
 
 bool ww_vfs_delete(WWProcess* p, const char* win_path) {
     char host[1024];
     ww_vfs_resolve_writable(p, win_path, host, sizeof(host));
-    return unlink(host) == 0 || rmdir(host) == 0;
+    bool ok = (unlink(host) == 0 || rmdir(host) == 0);
+    if (ok) vfs_mark_save_dirty(p);
+    return ok;
 }
 
 bool ww_vfs_move(WWProcess* p, const char* src_win, const char* dst_win) {
     char src[1024], dst[1024];
     ww_vfs_resolve_writable(p, src_win, src, sizeof(src));
     ww_vfs_resolve_writable(p, dst_win, dst, sizeof(dst));
-    return rename(src, dst) == 0;
+    bool ok = (rename(src, dst) == 0);
+    if (ok) vfs_mark_save_dirty(p);
+    return ok;
 }
 
 bool ww_vfs_copy(WWProcess* p, const char* src_win, const char* dst_win) {

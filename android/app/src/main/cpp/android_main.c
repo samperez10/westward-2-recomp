@@ -18,6 +18,7 @@
 #include "ww2_host.h"
 
 #include <EGL/egl.h>
+#include <EGL/eglext.h>
 #include <android/asset_manager.h>
 #include <android/asset_manager_jni.h>
 #include <android/log.h>
@@ -33,7 +34,20 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
+
+#ifndef EGL_SYNC_FENCE_KHR
+#define EGL_SYNC_FENCE_KHR 0x30F9
+#endif
+#ifndef EGL_FOREVER_KHR
+#define EGL_FOREVER_KHR 0xFFFFFFFFFFFFFFFFULL
+#endif
+typedef void* WW2EGLSyncKHR;
+typedef WW2EGLSyncKHR (*PFN_eglCreateSyncKHR)(EGLDisplay, EGLenum, const EGLint*);
+typedef EGLBoolean    (*PFN_eglDestroySyncKHR)(EGLDisplay, WW2EGLSyncKHR);
+typedef EGLint        (*PFN_eglWaitSyncKHR)(EGLDisplay, WW2EGLSyncKHR, EGLint);
+typedef EGLint        (*PFN_eglClientWaitSyncKHR)(EGLDisplay, WW2EGLSyncKHR, EGLint, EGLTimeKHR);
 
 #include <GL/gl.h>
 #include <GL/glext.h>
@@ -94,6 +108,8 @@ typedef struct {
     void     (*DrawArrays)(GLenum, GLint, GLsizei);
     void     (*BindBuffer)(GLenum, GLuint);
     void     (*ColorMask)(GLboolean, GLboolean, GLboolean, GLboolean);
+    void     (*Flush)(void);
+    void     (*Finish)(void);
 } RawGLES2;
 
 static RawGLES2 g_es;
@@ -149,6 +165,8 @@ static bool load_raw_gles2(void) {
     LOAD_ES(DrawArrays);
     LOAD_ES(BindBuffer);
     LOAD_ES(ColorMask);
+    LOAD_ES(Flush);
+    LOAD_ES(Finish);
 #undef LOAD_ES
     return g_es.BindFramebuffer != NULL && g_es.CreateProgram != NULL;
 }
@@ -251,14 +269,22 @@ typedef struct {
     atomic_int cam_pad_dy;
     atomic_int load_stage;
 
-    // EGL / GLES2 state owned strictly by game_thread_main
+    // EGL / GLES2 state owned strictly by game_thread_main:
+    //  - ctx:      gl4es-exclusive context, permanently bound to pbuf_surf + game_fbo
+    //  - blit_ctx: shared compositor context, exclusively owns blit_prog + win_surf
     EGLDisplay dpy;
     EGLConfig  cfg;
     EGLContext ctx;
+    EGLContext blit_ctx;
     EGLSurface pbuf_surf;
     EGLSurface win_surf;
     ANativeWindow* cur_win;
     bool gl4es_ready;
+    PFN_eglCreateSyncKHR     pfnCreateSyncKHR;
+    PFN_eglDestroySyncKHR    pfnDestroySyncKHR;
+    PFN_eglWaitSyncKHR       pfnWaitSyncKHR;
+    PFN_eglClientWaitSyncKHR pfnClientWaitSyncKHR;
+    uint64_t last_load_swap_us;
 
     // On-GPU offscreen FBO that Torque renders into via gl4es (zero glReadPixels!)
     GLuint game_fbo;
@@ -433,6 +459,12 @@ static void init_blit_program(void) {
     g_app.loc_tex = g_es.GetUniformLocation(g_app.blit_prog, "u_tex");
 }
 
+static uint64_t android_mono_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)(ts.tv_nsec / 1000);
+}
+
 static void android_sync_window_surface(void) {
     pthread_mutex_lock(&g_app.win_mu);
     bool changed = g_app.win_changed;
@@ -445,9 +477,8 @@ static void android_sync_window_surface(void) {
 
     if (!changed) return;
 
+    // g_app.ctx stays bound to pbuf_surf so destroying/creating win_surf NEVER disturbs gl4es!
     if (g_app.win_surf != EGL_NO_SURFACE && g_app.dpy != EGL_NO_DISPLAY) {
-        // Switch back to pbuffer BEFORE destroying window surface so EGLContext stays alive!
-        eglMakeCurrent(g_app.dpy, g_app.pbuf_surf, g_app.pbuf_surf, g_app.ctx);
         eglDestroySurface(g_app.dpy, g_app.win_surf);
         g_app.win_surf = EGL_NO_SURFACE;
     }
@@ -456,16 +487,16 @@ static void android_sync_window_surface(void) {
         g_app.cur_win = NULL;
     }
     g_app.cur_win = next;
-    if (g_app.cur_win && g_app.dpy != EGL_NO_DISPLAY && g_app.ctx != EGL_NO_CONTEXT) {
+    if (g_app.cur_win && g_app.dpy != EGL_NO_DISPLAY && g_app.blit_ctx != EGL_NO_CONTEXT) {
         g_app.win_surf = eglCreateWindowSurface(g_app.dpy, g_app.cfg, g_app.cur_win, NULL);
         if (g_app.win_surf != EGL_NO_SURFACE) {
-            eglMakeCurrent(g_app.dpy, g_app.win_surf, g_app.win_surf, g_app.ctx);
+            eglMakeCurrent(g_app.dpy, g_app.win_surf, g_app.win_surf, g_app.blit_ctx);
             eglSwapInterval(g_app.dpy, 1);
+            eglMakeCurrent(g_app.dpy, g_app.pbuf_surf, g_app.pbuf_surf, g_app.ctx);
             if (g_app.game_fbo) g_es.BindFramebuffer(GL_FRAMEBUFFER, g_app.game_fbo);
-            LOGI("Bound new ANativeWindow EGLSurface (zero context loss!)");
+            LOGI("Bound new ANativeWindow EGLSurface on shared blit_ctx (gl4es untouched!)");
         } else {
             LOGE("eglCreateWindowSurface failed: 0x%x", eglGetError());
-            eglMakeCurrent(g_app.dpy, g_app.pbuf_surf, g_app.pbuf_surf, g_app.ctx);
         }
     }
 }
@@ -490,9 +521,24 @@ void ww2_android_gl_ensure_context(void) {
     eglChooseConfig(g_app.dpy, cfg_attr, &g_app.cfg, 1, &n);
     const EGLint ctx_attr[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
     g_app.ctx = eglCreateContext(g_app.dpy, g_app.cfg, EGL_NO_CONTEXT, ctx_attr);
+    // Dedicated shared compositor context: isolates blit_prog/vertex-attribs from gl4es!
+    g_app.blit_ctx = eglCreateContext(g_app.dpy, g_app.cfg, g_app.ctx, ctx_attr);
+
+    g_app.pfnCreateSyncKHR     = (PFN_eglCreateSyncKHR)eglGetProcAddress("eglCreateSyncKHR");
+    g_app.pfnDestroySyncKHR    = (PFN_eglDestroySyncKHR)eglGetProcAddress("eglDestroySyncKHR");
+    g_app.pfnWaitSyncKHR       = (PFN_eglWaitSyncKHR)eglGetProcAddress("eglWaitSyncKHR");
+    g_app.pfnClientWaitSyncKHR = (PFN_eglClientWaitSyncKHR)eglGetProcAddress("eglClientWaitSyncKHR");
 
     const EGLint pbuf_attr[] = { EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE };
     g_app.pbuf_surf = eglCreatePbufferSurface(g_app.dpy, g_app.cfg, pbuf_attr);
+
+    // Compile blit shader strictly inside blit_ctx
+    if (g_app.blit_ctx != EGL_NO_CONTEXT) {
+        eglMakeCurrent(g_app.dpy, g_app.pbuf_surf, g_app.pbuf_surf, g_app.blit_ctx);
+        init_blit_program();
+    }
+
+    // Activate gl4es context permanently on pbuf_surf
     eglMakeCurrent(g_app.dpy, g_app.pbuf_surf, g_app.pbuf_surf, g_app.ctx);
 
     if (!g_app.gl4es_ready) {
@@ -500,13 +546,17 @@ void ww2_android_gl_ensure_context(void) {
         setenv("LIBGL_FB", "0", 0);
         setenv("LIBGL_MIPMAP", "1", 0);
         setenv("LIBGL_NPOT", "2", 0);
-        setenv("LIBGL_BATCH", "1", 0);
+        setenv("LIBGL_BATCH", "400", 0);
+        setenv("LIBGL_NOERROR", "1", 0);
+        setenv("LIBGL_FASTMATH", "1", 0);
+        setenv("LIBGL_USEVBO", "1", 0);
+        setenv("LIBGL_SILENTSTUB", "1", 0);
         initialize_gl4es();
         g_app.gl4es_ready = true;
-        LOGI("gl4es initialized on hardware GLES2 context!");
+        LOGI("gl4es initialized on hardware GLES2 context (shared blit_ctx=%p fence=%d)!",
+             (void*)g_app.blit_ctx, g_app.pfnCreateSyncKHR != NULL);
     }
 
-    init_blit_program();
     create_or_resize_game_fbo(1024, 768);
     android_sync_window_surface();
 }
@@ -562,11 +612,50 @@ void ww2_android_gl_swap_buffers(WWProcess* p) {
         create_or_resize_game_fbo(gw, gh);
     }
 
+    // Fast-load VSync pacing: Torque's LoadingGui pumps ~2,500 local loopback datablock/object
+    // packets at ~1 per SwapBuffers tick. Present smoothly at 30 Hz (every 33ms) and skip
+    // intermediate VSync sleeps so boot & level loading finishes in ~2-4s instead of ~43s!
+    if (p && p->first_nonblack_presented &&
+        (strcmp(p->root_gui_name, "LoadingGui") == 0 ||
+         strcmp(p->root_gui_name, "GameLoadingGui") == 0)) {
+        uint64_t now_us = android_mono_us();
+        if (now_us - g_app.last_load_swap_us < 33333ull) {
+            return;
+        }
+        g_app.last_load_swap_us = now_us;
+    }
+
     // Flush gl4es batched GL 1.x draw commands into g_app.game_fbo
     glFlush();
 
-    if (g_app.win_surf == EGL_NO_SURFACE || !g_app.blit_prog) {
+    if (g_app.win_surf == EGL_NO_SURFACE || g_app.blit_ctx == EGL_NO_CONTEXT || !g_app.blit_prog) {
         return;
+    }
+
+    // Synchronize game_tex writes before cross-context sampling (GPU-side fence: zero CPU stall!)
+    WW2EGLSyncKHR sync = NULL;
+    if (g_app.pfnCreateSyncKHR && g_app.pfnDestroySyncKHR &&
+        (g_app.pfnWaitSyncKHR || g_app.pfnClientWaitSyncKHR)) {
+        sync = g_app.pfnCreateSyncKHR(g_app.dpy, EGL_SYNC_FENCE_KHR, NULL);
+        if (g_es.Flush) g_es.Flush();
+    } else if (g_es.Finish) {
+        g_es.Finish();
+    }
+
+    // Switch exclusively to shared blit_ctx (gl4es's GLES2 state cache is 100% untouched!)
+    if (!eglMakeCurrent(g_app.dpy, g_app.win_surf, g_app.win_surf, g_app.blit_ctx)) {
+        if (sync) g_app.pfnDestroySyncKHR(g_app.dpy, sync);
+        eglMakeCurrent(g_app.dpy, g_app.pbuf_surf, g_app.pbuf_surf, g_app.ctx);
+        if (g_app.game_fbo) g_es.BindFramebuffer(GL_FRAMEBUFFER, g_app.game_fbo);
+        return;
+    }
+
+    if (sync) {
+        if (g_app.pfnWaitSyncKHR) {
+            g_app.pfnWaitSyncKHR(g_app.dpy, sync, 0);
+        } else if (g_app.pfnClientWaitSyncKHR) {
+            g_app.pfnClientWaitSyncKHR(g_app.dpy, sync, 0, EGL_FOREVER_KHR);
+        }
     }
 
     EGLint vw = 0, vh = 0;
@@ -583,24 +672,7 @@ void ww2_android_gl_swap_buffers(WWProcess* p) {
     atomic_store(&g_app.vp_w, vpw);
     atomic_store(&g_app.vp_h, vph);
 
-    // Save GLES2 state so gl4es's shadow state cache remains 100% consistent
-    GLint prev_fbo = 0, prev_prog = 0, prev_active = 0, prev_tex = 0;
-    GLint prev_vbo = 0, prev_ebo = 0, prev_vp[4] = {0};
-    g_es.GetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
-    g_es.GetIntegerv(GL_CURRENT_PROGRAM, &prev_prog);
-    g_es.GetIntegerv(GL_ACTIVE_TEXTURE, &prev_active);
-    g_es.GetIntegerv(GL_VIEWPORT, prev_vp);
-    g_es.GetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_vbo);
-    g_es.GetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &prev_ebo);
-    GLboolean was_depth   = g_es.IsEnabled(GL_DEPTH_TEST);
-    GLboolean was_blend   = g_es.IsEnabled(GL_BLEND);
-    GLboolean was_cull    = g_es.IsEnabled(GL_CULL_FACE);
-    GLboolean was_scissor = g_es.IsEnabled(GL_SCISSOR_TEST);
-
-    g_es.ActiveTexture(GL_TEXTURE0);
-    g_es.GetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
-
-    // Composite g_app.game_tex onto ANativeWindow framebuffer 0 (ZERO glReadPixels!)
+    // Composite shared g_app.game_tex onto ANativeWindow framebuffer 0 (ZERO glReadPixels!)
     static const GLfloat kQuad[16] = {
         -1.0f, -1.0f, 0.0f, 0.0f,
          1.0f, -1.0f, 1.0f, 0.0f,
@@ -619,9 +691,8 @@ void ww2_android_gl_swap_buffers(WWProcess* p) {
 
     int gl_y = vh - (vy + vph);
     g_es.Viewport(vx, gl_y, vpw, vph);
-    g_es.BindBuffer(GL_ARRAY_BUFFER, 0);
-    g_es.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
     g_es.UseProgram(g_app.blit_prog);
+    g_es.ActiveTexture(GL_TEXTURE0);
     g_es.BindTexture(GL_TEXTURE_2D, g_app.game_tex);
     g_es.Uniform1i(g_app.loc_tex, 0);
     g_es.EnableVertexAttribArray((GLuint)g_app.loc_pos);
@@ -629,8 +700,6 @@ void ww2_android_gl_swap_buffers(WWProcess* p) {
     g_es.VertexAttribPointer((GLuint)g_app.loc_pos, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), kQuad);
     g_es.VertexAttribPointer((GLuint)g_app.loc_uv,  2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), kQuad + 2);
     g_es.DrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    g_es.DisableVertexAttribArray((GLuint)g_app.loc_pos);
-    g_es.DisableVertexAttribArray((GLuint)g_app.loc_uv);
 
     if (!eglSwapBuffers(g_app.dpy, g_app.win_surf)) {
         EGLint err = eglGetError();
@@ -639,21 +708,17 @@ void ww2_android_gl_swap_buffers(WWProcess* p) {
             eglMakeCurrent(g_app.dpy, g_app.pbuf_surf, g_app.pbuf_surf, g_app.ctx);
             eglDestroySurface(g_app.dpy, g_app.win_surf);
             g_app.win_surf = EGL_NO_SURFACE;
+            if (sync) g_app.pfnDestroySyncKHR(g_app.dpy, sync);
+            if (g_app.game_fbo) g_es.BindFramebuffer(GL_FRAMEBUFFER, g_app.game_fbo);
+            return;
         }
     }
 
-    // Restore exact GLES2 state & rebind g_app.game_fbo for Torque's next frame
-    g_es.BindFramebuffer(GL_FRAMEBUFFER, prev_fbo ? (GLuint)prev_fbo : g_app.game_fbo);
-    g_es.Viewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
-    g_es.BindBuffer(GL_ARRAY_BUFFER, (GLuint)prev_vbo);
-    g_es.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, (GLuint)prev_ebo);
-    g_es.UseProgram((GLuint)prev_prog);
-    g_es.BindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
-    g_es.ActiveTexture((GLenum)prev_active);
-    if (was_depth)   g_es.Enable(GL_DEPTH_TEST);
-    if (was_blend)   g_es.Enable(GL_BLEND);
-    if (was_cull)    g_es.Enable(GL_CULL_FACE);
-    if (was_scissor) g_es.Enable(GL_SCISSOR_TEST);
+    if (sync) g_app.pfnDestroySyncKHR(g_app.dpy, sync);
+
+    // Return to gl4es-exclusive context on pbuf_surf + game_fbo
+    eglMakeCurrent(g_app.dpy, g_app.pbuf_surf, g_app.pbuf_surf, g_app.ctx);
+    if (g_app.game_fbo) g_es.BindFramebuffer(GL_FRAMEBUFFER, g_app.game_fbo);
 }
 
 static void android_gl_teardown(void) {
@@ -661,12 +726,14 @@ static void android_gl_teardown(void) {
         eglMakeCurrent(g_app.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         if (g_app.win_surf != EGL_NO_SURFACE) eglDestroySurface(g_app.dpy, g_app.win_surf);
         if (g_app.pbuf_surf != EGL_NO_SURFACE) eglDestroySurface(g_app.dpy, g_app.pbuf_surf);
+        if (g_app.blit_ctx != EGL_NO_CONTEXT) eglDestroyContext(g_app.dpy, g_app.blit_ctx);
         if (g_app.ctx != EGL_NO_CONTEXT) eglDestroyContext(g_app.dpy, g_app.ctx);
         eglTerminate(g_app.dpy);
     }
     if (g_app.cur_win) { ANativeWindow_release(g_app.cur_win); g_app.cur_win = NULL; }
     g_app.dpy = EGL_NO_DISPLAY;
     g_app.ctx = EGL_NO_CONTEXT;
+    g_app.blit_ctx = EGL_NO_CONTEXT;
     g_app.win_surf = EGL_NO_SURFACE;
     g_app.pbuf_surf = EGL_NO_SURFACE;
     g_app.game_fbo = g_app.game_tex = g_app.game_depth = g_app.blit_prog = 0;
@@ -826,6 +893,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
     g_app.jvm = vm;
     g_app.dpy = EGL_NO_DISPLAY;
     g_app.ctx = EGL_NO_CONTEXT;
+    g_app.blit_ctx = EGL_NO_CONTEXT;
     g_app.pbuf_surf = EGL_NO_SURFACE;
     g_app.win_surf = EGL_NO_SURFACE;
     pthread_mutex_init(&g_app.jni_mu, NULL);

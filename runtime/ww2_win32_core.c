@@ -963,7 +963,12 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             if (p->headless_fast) {
                 p->headless_tick_us += (uint64_t)(ms > 0 ? ms : 1u) * 1000ull;
             } else if (ms > 0 && ms < 250) {
-                usleep(ms * 1000u);
+                bool loading_fast = !p->paused &&
+                    (strcmp(p->root_gui_name, "LoadingGui") == 0 ||
+                     strcmp(p->root_gui_name, "GameLoadingGui") == 0);
+                if (!loading_fast) {
+                    usleep(ms * 1000u);
+                }
             }
             ret_stdcall(c, 1, 0u);
             return true;
