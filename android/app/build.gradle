@@ -9,6 +9,25 @@ def wwAssetsDir = new File(repoRoot, 'inputs/assets')
 def wwGenResDir = new File(repoRoot, 'inputs/res')
 def hasCcache = (System.getenv('WW_USE_CCACHE') == '1') || (new File('/usr/bin/ccache').exists())
 
+def wwVersionFile = new File(repoRoot, 'VERSION')
+def wwVersionName = wwVersionFile.exists() ? wwVersionFile.getText('UTF-8').trim() : '1.1.0'
+def wwVersionCode = 1
+try {
+    def proc = ['git', '-C', repoRoot.absolutePath, 'rev-list', '--count', 'HEAD'].execute()
+    proc.waitFor()
+    if (proc.exitValue() == 0) {
+        def cnt = proc.text.trim()
+        if (cnt.isInteger() && (cnt as Integer) > 0) {
+            wwVersionCode = cnt as Integer
+        }
+    }
+} catch (Exception ignored) {
+    def rn = System.getenv('GITHUB_RUN_NUMBER')
+    if (rn != null && rn.isInteger() && (rn as Integer) > 0) {
+        wwVersionCode = rn as Integer
+    }
+}
+
 android {
     namespace 'com.westward2.recomp'
     compileSdk 34
@@ -18,8 +37,8 @@ android {
         applicationId 'com.westward2.recomp'
         minSdk 26
         targetSdk 34
-        versionCode 1
-        versionName '1.0.0'
+        versionCode wwVersionCode
+        versionName wwVersionName
 
         ndk {
             abiFilters 'arm64-v8a'

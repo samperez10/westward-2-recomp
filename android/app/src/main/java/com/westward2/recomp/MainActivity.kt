@@ -588,11 +588,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             Gravity.CENTER
         ))
 
-        val recompVer = try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.0.0"
-        } catch (_: Exception) {
-            "1.0.0"
-        }
+        val recompVer = getRecompVersionName()
         val credits = TextView(this).apply {
             text = "Android Recomp v$recompVer\nPort by xnote12"
             setTextColor(Color.parseColor("#B8D9C3A0"))
@@ -1278,15 +1274,32 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         return result.get()
     }
 
+    private fun getRecompVersionName(): String = try {
+        packageManager.getPackageInfo(packageName, 0).versionName ?: "1.1.0"
+    } catch (_: Exception) {
+        "1.1.0"
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getRecompVersionHeader(): String = try {
+        val pi = packageManager.getPackageInfo(packageName, 0)
+        val vn = pi.versionName ?: "1.1.0"
+        val vc = if (android.os.Build.VERSION.SDK_INT >= 28) pi.longVersionCode else pi.versionCode.toLong()
+        "version=v$vn ($vc)"
+    } catch (_: Exception) {
+        "version=v1.1.0"
+    }
+
     private fun checkAndShowPreviousCrashReport(crashFile: File) {
         if (!crashFile.exists() || crashFile.length() <= 0L) return
-        val trace = try {
+        val raw = try {
             crashFile.readText().trim()
         } catch (_: Exception) {
             ""
         }
         try { crashFile.delete() } catch (_: Exception) {}
-        if (trace.isEmpty()) return
+        if (raw.isEmpty()) return
+        val trace = "${getRecompVersionHeader()}\n$raw"
         mainHandler.post {
             val box = ScrollView(this).apply {
                 val pad = (16 * resources.displayMetrics.density).toInt()
@@ -1314,12 +1327,13 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     @Suppress("unused") // Called from JNI on fatal recomp_unimplemented() trap
     fun showFatalError(msg: String) {
         fatalShown = true
+        val fullMsg = "${getRecompVersionHeader()}\n$msg"
         runOnUiThread {
             val box = ScrollView(this).apply {
                 val pad = (16 * resources.displayMetrics.density).toInt()
                 setPadding(pad, pad / 2, pad, pad / 2)
                 addView(TextView(this@MainActivity).apply {
-                    text = msg
+                    text = fullMsg
                     typeface = Typeface.MONOSPACE
                     setTextIsSelectable(true)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -1331,7 +1345,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 .setCancelable(false)
                 .setNeutralButton("Copy Diagnostics") { _, _ ->
                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("WW2Trap", msg))
+                    cm.setPrimaryClip(ClipData.newPlainText("WW2Trap", fullMsg))
                     Toast.makeText(this, "Copied diagnostics to clipboard", Toast.LENGTH_SHORT).show()
                     finish()
                 }
