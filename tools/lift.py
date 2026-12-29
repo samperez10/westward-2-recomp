@@ -7,6 +7,7 @@ from pathlib import Path
 import collections
 import json
 import os
+import re
 import struct
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -769,6 +770,7 @@ class Lifter:
         hle_bodies: Optional[Dict[int, str]] = None,
         inline_cookie_va: int = 0,
         cookie_global_va: int = 0,
+        safe_vector_iter: bool = False,
     ) -> None:
         self.fn_prefix = fn_prefix
         self.static_setjmp_va = static_setjmp_va
@@ -778,6 +780,9 @@ class Lifter:
         self.hle_bodies: Dict[int, str] = hle_bodies or {}
         self.inline_cookie_va: int = inline_cookie_va
         self.cookie_global_va: int = cookie_global_va
+        self.safe_vector_iter: bool = safe_vector_iter
+        self.safe_vec_fwd: int = 0
+        self.safe_vec_bwd: int = 0
         self.dead_flags_elided: int = 0
         self.code: CodeSpace = disc["code"]
         self.branch_info: Dict[int, Tuple[int, int]] = disc["branch_info"]
@@ -1820,6 +1825,8 @@ class Lifter:
             ]
         if self._fn_setjmp_count > 0:
             lines.append(f"    jmp_buf _recomp_jb[{self._fn_setjmp_count}];")
+        if self.safe_vector_iter:
+            self._harden_vector_loops(body_lines)
         lines.extend(body_lines)
         lines.append("}")
         code = "\n".join(lines)
@@ -1835,6 +1842,78 @@ class Lifter:
                 + code.replace(sig, orig_sig, 1)
             )
         return code, len(vas)
+
+    _RE_JNE = re.compile(r"^    if \(cc_ne\(ctx\)\) goto (L_([0-9a-fA-F]+)); /\* 0x([0-9a-fA-F]+): jne ")
+    _RE_CMP_RR = re.compile(r"alu_sub32\(ctx, ctx->(e[a-z]{2}), ctx->(e[a-z]{2})\)")
+    _RE_CMP_RM = re.compile(r"alu_sub32\(ctx, ctx->(e[a-z]{2}), mem_rd32\(ctx->mem, ")
+    _RE_LEA = re.compile(r"ctx->(e[a-z]{2}) = \(\(ctx->(e[a-z]{2}) \+ \(ctx->(e[a-z]{2}) \* 4u\)\)\);")
+
+    def _harden_vector_loops(self, body_lines: List[str]) -> None:
+        """Harden MSVC Vector/SimSet pointer-iterator `!= end()` / `!= begin()`
+        loops against out-of-bounds walks when an element deletes itself or
+        mutates the vector mid-iteration.
+        - Forward:  add iter, 4; lea end, [base + cnt*4]; cmp iter, end; jne -> iter >= base && cc_b
+        - Backward: (sub iter, 4 in loop); cmp iter, [mem]; jne              -> cc_a
+        100% identical on non-shrinking iterations; prevents infinite OOB walks."""
+        label_idx: Dict[str, int] = {}
+        for idx, line in enumerate(body_lines):
+            if line.startswith("L_") and line.endswith(":"):
+                label_idx[line[:-1]] = idx
+        re_jne = self._RE_JNE
+        re_cmp_rr = self._RE_CMP_RR
+        re_cmp_rm = self._RE_CMP_RM
+        re_lea = self._RE_LEA
+        for i in range(2, len(body_lines)):
+            m_jne = re_jne.match(body_lines[i])
+            if not m_jne:
+                continue
+            lbl, tgt_hex, cur_hex = m_jne.group(1), m_jne.group(2), m_jne.group(3)
+            if int(tgt_hex, 16) >= int(cur_hex, 16):
+                continue
+            prev = body_lines[i - 1]
+            # Pattern A: forward `add iter, 4; lea end, [base + cnt*4]; cmp iter, end; jne`
+            m_rr = re_cmp_rr.search(prev)
+            if m_rr:
+                it_reg, end_reg = m_rr.group(1), m_rr.group(2)
+                win_start = max(0, i - 6)
+                # Stay within the same basic block
+                blk_lines = []
+                for k in range(i - 1, win_start - 1, -1):
+                    lk = body_lines[k]
+                    if lk.startswith("L_") or "goto " in lk or "sub_" in lk or "recomp_dispatch" in lk:
+                        break
+                    blk_lines.append((k, lk))
+                has_inc = any(
+                    (f"ctx->{it_reg} += (0x00000004u);" in lk or f"alu_add32(ctx, ctx->{it_reg}, 0x00000004u)" in lk)
+                    for _, lk in blk_lines
+                )
+                lea_match = None
+                for k, lk in blk_lines:
+                    ml = re_lea.search(lk)
+                    if ml and ml.group(1) == end_reg:
+                        lea_match = (k, ml.group(2))
+                        break
+                if has_inc and lea_match is not None:
+                    lea_k, base_reg = lea_match
+                    # Check whether base_reg is still intact at line i
+                    base_clobbered = (base_reg == end_reg) or any(
+                        body_lines[k].strip().startswith(f"ctx->{base_reg} =")
+                        for k in range(lea_k + 1, i)
+                    )
+                    cond = "cc_b(ctx)" if base_clobbered else f"(ctx->{it_reg} >= ctx->{base_reg} && cc_b(ctx))"
+                    body_lines[i] = body_lines[i].replace("if (cc_ne(ctx))", f"if ({cond})", 1)
+                    self.safe_vec_fwd += 1
+                    continue
+            # Pattern B: backward `(sub iter, 4 in loop body) ... cmp iter, [mem]; jne`
+            m_rm = re_cmp_rm.search(prev)
+            if m_rm and lbl in label_idx and label_idx[lbl] < i:
+                it_reg = m_rm.group(1)
+                loop_body = "\n".join(body_lines[label_idx[lbl]:i])
+                if re.search(rf"/\* 0x[0-9a-f]+: sub {it_reg}, 4 \*/", loop_body) and not re.search(
+                    rf"/\* 0x[0-9a-f]+: add {it_reg}, ", loop_body
+                ):
+                    body_lines[i] = body_lines[i].replace("if (cc_ne(ctx))", "if (cc_a(ctx))", 1)
+                    self.safe_vec_bwd += 1
 
 
 def lift_module(
@@ -1856,6 +1935,7 @@ def lift_module(
     hle_bodies=None,
     inline_cookie_va=0,
     cookie_global_va=0,
+    safe_vector_iter=False,
 ):
     disc = discover_image(pe, seeds, fn_prefix=fn_prefix,
                           securom_peepholes=securom_peepholes,
@@ -1877,6 +1957,7 @@ def lift_module(
         hle_bodies=hle_bodies,
         inline_cookie_va=inline_cookie_va,
         cookie_global_va=cookie_global_va,
+        safe_vector_iter=safe_vector_iter,
     )
     base = pe.OPTIONAL_HEADER.ImageBase
     size_of_image = pe.OPTIONAL_HEADER.SizeOfImage

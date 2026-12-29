@@ -275,6 +275,24 @@ static void test_runtime_crash_guards(WWProcess* p) {
           "RaiseException(0xE06D7363) decodes MSVC C++ exception class name");
     p->exited = false;
     p->last_error[0] = '\0';
+
+    // 8. Unsigned Vector/SimSet loop-latch safety under mid-iteration last-element deletion & reallocation
+    {
+        uint32_t base = 0x06001000u, cnt = 3u;
+        uint32_t iter = base + 2u * 4u; // pointing at last element index 2
+        cnt = 2u;                       // last element deleted itself during iteration
+        iter += 4u;                     // iterator steps to &arr[3] while end is &arr[2]
+        uint32_t end = base + cnt * 4u;
+        (void)alu_sub32(&p->cpu, iter, end);
+        CHECK(!(iter >= base && cc_b(&p->cpu)), "Hardened forward Vector latch exits when last element deletes itself");
+        uint32_t new_base = 0x06009000u; // vector reallocated to higher address
+        uint32_t new_end  = new_base + 4u * 4u;
+        (void)alu_sub32(&p->cpu, iter, new_end);
+        CHECK(!(iter >= new_base && cc_b(&p->cpu)), "Hardened forward Vector latch exits when buffer reallocates");
+        uint32_t b_iter = base - 4u;    // backward loop underflow below base
+        (void)alu_sub32(&p->cpu, b_iter, base);
+        CHECK(!cc_a(&p->cpu), "Hardened backward Vector latch exits on underflow below base");
+    }
 }
 
 static void test_gl_and_al_abi(WWProcess* p) {
