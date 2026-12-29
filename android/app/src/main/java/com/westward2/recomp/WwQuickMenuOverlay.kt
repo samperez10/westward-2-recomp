@@ -31,12 +31,14 @@ import android.widget.TextView
  */
 class WwQuickMenuOverlay(
     context: Context,
-    initialViewMode: Int = 0,      // 0 = Wide 16:9 (1366), 1 = Full Wide (device), 2 = Classic 4:3
+    initialViewMode: Int = 0,      // 0 = Classic 4:3 (default), 1 = Wide 16:9 (1366), 2 = Full Wide (device)
+    initialPerfMode: Boolean = false, // false = Native 100%, true = Perf 75% GPU render scale
     initialTouchPad: Boolean = true,
     initialCamSpeedLevel: Int = 1, // 0 = Slow (28), 1 = Normal (45), 2 = Fast (70)
     initialMuted: Boolean = false,
     initialShowFps: Boolean = false,
     private val onCycleViewMode: (Int) -> Unit,
+    private val onTogglePerfMode: (Boolean) -> Unit,
     private val onToggleTouchPad: (Boolean) -> Unit,
     private val onCycleCamSpeed: (Int) -> Unit,
     private val onToggleMute: (Boolean) -> Unit,
@@ -47,6 +49,7 @@ class WwQuickMenuOverlay(
 ) : FrameLayout(context) {
 
     private var viewMode = initialViewMode.coerceIn(0, 2)
+    private var perfMode = initialPerfMode
     private var touchPadEnabled = initialTouchPad
     private var camSpeedLevel = initialCamSpeedLevel.coerceIn(0, 2)
     private var muted = initialMuted
@@ -57,6 +60,7 @@ class WwQuickMenuOverlay(
     private lateinit var tabView: TextView
     private lateinit var drawerView: LinearLayout
     private lateinit var btnViewMode: TextView
+    private lateinit var btnPerfMode: TextView
     private lateinit var btnTouchPad: TextView
     private lateinit var btnCamSpeed: TextView
     private lateinit var btnMute: TextView
@@ -70,9 +74,9 @@ class WwQuickMenuOverlay(
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
 
     private fun viewModeLabel(): String = when (viewMode) {
-        1 -> "View: Full Wide"
-        2 -> "View: Classic 4:3"
-        else -> "View: Wide 16:9"
+        1 -> "View: Wide 16:9"
+        2 -> "View: Full Wide"
+        else -> "View: Classic 4:3"
     }
 
     private fun camSpeedLabel(): String = when (camSpeedLevel) {
@@ -102,8 +106,9 @@ class WwQuickMenuOverlay(
             }
             setOnClickListener { toggleDrawer() }
         }
-        val tabLp = LayoutParams(dp(28), dp(64)).apply {
-            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+        val tabLp = LayoutParams(dp(28), dp(56)).apply {
+            gravity = Gravity.END or Gravity.TOP
+            topMargin = dp(10)
         }
         addView(tabView, tabLp)
 
@@ -136,6 +141,11 @@ class WwQuickMenuOverlay(
             viewMode = (viewMode + 1) % 3
             btnViewMode.text = viewModeLabel()
             onCycleViewMode(viewMode)
+        }
+        btnPerfMode = makeItem(if (perfMode) "Perf Mode: ON (75%)" else "Perf Mode: OFF") {
+            perfMode = !perfMode
+            btnPerfMode.text = if (perfMode) "Perf Mode: ON (75%)" else "Perf Mode: OFF"
+            onTogglePerfMode(perfMode)
         }
         btnTouchPad = makeItem(if (touchPadEnabled) "Touch Pad: ON" else "Touch Pad: OFF") {
             touchPadEnabled = !touchPadEnabled
@@ -171,6 +181,7 @@ class WwQuickMenuOverlay(
         }
 
         drawerView.addView(btnViewMode)
+        drawerView.addView(btnPerfMode)
         drawerView.addView(btnTouchPad)
         drawerView.addView(btnCamSpeed)
         drawerView.addView(btnMute)
@@ -180,7 +191,8 @@ class WwQuickMenuOverlay(
         drawerView.addView(btnExit)
 
         val drawerLp = LayoutParams(dp(208), LayoutParams.WRAP_CONTENT).apply {
-            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            gravity = Gravity.END or Gravity.TOP
+            topMargin = dp(10)
             marginEnd = dp(34)
         }
         addView(drawerView, drawerLp)

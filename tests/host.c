@@ -328,7 +328,8 @@ static void step_automation(HostCtx* hc, uint64_t f) {
                 if (touch) {
                     float fwd = mem_rd_f32(p->cpu.mem, 0x008ec3d8u);
                     float rgt = mem_rd_f32(p->cpu.mem, 0x008ec3ecu);
-                    if (fabsf(fwd - 0.8f) < 0.05f && fabsf(rgt - 0.75f) < 0.05f) {
+                    // Default smooth damped camera speed (0.45x): after 8 frames ramps cleanly > 0.15f
+                    if (fwd > 0.15f && fwd <= 0.46f && rgt > 0.15f && rgt <= 0.46f) {
                         hc->saw_analog_pan = true;
                     }
                     ww_set_camera_pad_vec(p, 0, 0);

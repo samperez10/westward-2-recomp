@@ -234,6 +234,8 @@ typedef struct WWProcess {
 
     // In-game Hor+ widescreen target width (0 = Classic 4:3 1024x768; e.g. 1366 = 16:9 Wide)
     atomic_int wide_game_w;
+    // GPU internal render scale percent (100 = native, 75 = Perf Mode for older mobile GPUs)
+    atomic_int render_scale_pct;
 
     // Last error message
     char last_error[384];

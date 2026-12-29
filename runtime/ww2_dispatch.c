@@ -7,6 +7,7 @@
 #include <strings.h>
 
 void ww2_exe_dispatch(CpuContext* ctx, uint32_t va);
+void (*ww2_exe_resolve(uint32_t va))(CpuContext*);
 
 /* Zero-overhead crash diagnostics: store raw pointers/args on the hot path,
  * format strings only when dumping a crash/trap or tracing. */
@@ -78,6 +79,29 @@ void recomp_dispatch(CpuContext* ctx, uint32_t va) {
     }
 }
 
+/* Fast-path inline-cached indirect call resolver:
+ *  - Static .text functions (except hooked 0x00581d70) are cached into the callsite's
+ *    monomorphic PIC slot for 2-cycle dispatch on subsequent C++ vtable calls.
+ *  - Dynamic thunks (GL/AL/Win32) bypass ww2_exe_resolve completely via O(1) array lookup. */
+void recomp_dispatch_ic(CpuContext* ctx, uint32_t va, uint32_t* ic_va, void (**ic_fn)(CpuContext*)) {
+    g_ww2_last_va = va;
+    if (__builtin_expect(va == 0x00581d70u, 0)) {
+        ww2_hooks_pre_render((WWProcess*)ctx);
+        ww2_exe_dispatch(ctx, va);
+        return;
+    }
+    if (__builtin_expect(va - WW2_EXE_IMAGE_BASE < WW2_EXE_IMAGE_SIZE, 1)) {
+        void (*fn)(CpuContext*) = ww2_exe_resolve(va);
+        if (__builtin_expect(fn != NULL, 1)) {
+            *ic_va = va;
+            *ic_fn = fn;
+            fn(ctx);
+            return;
+        }
+    }
+    recomp_dispatch_external(ctx, va);
+}
+
 void recomp_import_call(CpuContext* ctx, uint32_t iat_va, const char* dll, const char* sym) {
     WWProcess* p = (WWProcess*)ctx;
     record_import(ctx, dll, sym);
@@ -87,6 +111,7 @@ void recomp_import_call(CpuContext* ctx, uint32_t iat_va, const char* dll, const
                 dll ? dll : "?", sym ? sym : "?", e->arg0, e->arg1, e->arg2, e->caller, ctx->esp);
     }
     if (dll) {
+        if ((dll[0] == 'K' || dll[0] == 'k') && ww_win32_call(p, dll, sym)) return;
         if (is_gl_dll_name(dll) && ww2_gl_dynamic_call(p, dll, sym)) return;
         if (is_al_dll_name(dll) && ww2_al_dynamic_call(p, dll, sym)) return;
         if (ww_gdi_call(p, dll, sym)) return;

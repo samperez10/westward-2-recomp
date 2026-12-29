@@ -40,6 +40,8 @@ set(WW_COMMON_CFLAGS
     ${WW_OPT_LEVEL}
     -fno-strict-aliasing
     -fomit-frame-pointer
+    -fno-math-errno
+    -fno-trapping-math
     -Wno-unused-variable
     -Wno-unused-label
     -Wno-unused-function
@@ -96,6 +98,10 @@ if(WW_BUILD_ANDROID_APK OR CMAKE_ANDROID_NDK)
     endif()
 
     target_include_directories(ww2_runtime PUBLIC "${WW2_GL4ES_SRC}/include")
+    # Compile gl4es at full -O3 -ffast-math and enable cross-TU ThinLTO on Android ARM64
+    target_compile_options(GL PRIVATE -O3 -ffast-math -fno-math-errno -flto=thin)
+    target_compile_options(ww2_runtime PRIVATE -flto=thin)
+    target_compile_options(ww2_lifted  PRIVATE -flto=thin)
 
     add_library(westward2 SHARED android/app/src/main/cpp/android_main.c)
     target_include_directories(westward2 PRIVATE
@@ -104,7 +110,8 @@ if(WW_BUILD_ANDROID_APK OR CMAKE_ANDROID_NDK)
         "${WW2_GL4ES_SRC}/include"
         "${WW_GEN_DIR}"
         "${WW_GEN_DIR}/exe")
-    target_compile_options(westward2 PRIVATE ${WW_COMMON_CFLAGS})
+    target_compile_options(westward2 PRIVATE ${WW_COMMON_CFLAGS} -flto=thin)
+    target_link_options(westward2 PRIVATE -flto=thin)
     # Link static gl4es (GL) and EGL (NOT libGLESv2 directly, to prevent symbol collision with gl4es;
     # both gl4es and android_main.c load raw libGLESv2.so via dlopen/dlsym!).
     target_link_libraries(westward2 PRIVATE ww2_core GL EGL android log z m dl)

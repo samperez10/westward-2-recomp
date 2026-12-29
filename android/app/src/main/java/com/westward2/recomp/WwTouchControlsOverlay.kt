@@ -95,8 +95,11 @@ class WwTouchControlsOverlay(
     private var aspectFill = false
     private var gameAspectRatio = 4f / 3f
     private var placingBuilding = false
+    private var rightRailVertical = false
     private val cameraPad: CompassPadView
     private val rightGrid: LinearLayout
+    private val topRow: LinearLayout
+    private val botRow: LinearLayout
     private val btnHero: IconActionButton
     private val btnRotate: IconActionButton
     private val btnShift: ToggleIconButton
@@ -130,14 +133,14 @@ class WwTouchControlsOverlay(
             clipToPadding = false
         }
 
-        val topRow = LinearLayout(context).apply {
+        topRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             isMotionEventSplittingEnabled = true
             clipChildren = false
             clipToPadding = false
         }
-        val botRow = LinearLayout(context).apply {
+        botRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             isMotionEventSplittingEnabled = true
@@ -250,25 +253,81 @@ class WwTouchControlsOverlay(
         applyAlignedLayout(w, h)
     }
 
+    private fun rebuildRightRail(verticalRail: Boolean, btnSizePx: Int) {
+        val gap = dpInt(if (verticalRail) 6f else 8f)
+        if (verticalRail != rightRailVertical) {
+            rightRailVertical = verticalRail
+            topRow.removeAllViews()
+            botRow.removeAllViews()
+            rightGrid.removeAllViews()
+            if (verticalRail) {
+                // Sleek 1x4 vertical column (fits 100% inside narrow 16:9 side bar with zero map overlap!)
+                val order = listOf(btnHero, btnRotate, btnShift, btnOrder)
+                for (i in order.indices) {
+                    rightGrid.addView(order[i], LinearLayout.LayoutParams(btnSizePx, btnSizePx).apply {
+                        bottomMargin = if (i < order.lastIndex) gap else 0
+                    })
+                }
+            } else {
+                // Spacious 2x2 Frontier plaque grid for Classic 4:3 side pillarbox
+                topRow.addView(btnHero, LinearLayout.LayoutParams(btnSizePx, btnSizePx).apply { marginEnd = gap })
+                topRow.addView(btnRotate, LinearLayout.LayoutParams(btnSizePx, btnSizePx))
+                botRow.addView(btnShift, LinearLayout.LayoutParams(btnSizePx, btnSizePx).apply { marginEnd = gap })
+                botRow.addView(btnOrder, LinearLayout.LayoutParams(btnSizePx, btnSizePx))
+                rightGrid.addView(topRow, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = gap })
+                rightGrid.addView(botRow)
+            }
+        } else {
+            val btns = listOf(btnHero, btnRotate, btnShift, btnOrder)
+            for (i in btns.indices) {
+                (btns[i].layoutParams as? LinearLayout.LayoutParams)?.apply {
+                    width = btnSizePx
+                    height = btnSizePx
+                    if (verticalRail) {
+                        marginEnd = 0
+                        bottomMargin = if (i < btns.lastIndex) gap else 0
+                    } else {
+                        bottomMargin = 0
+                        marginEnd = if (i == 0 || i == 2) gap else 0
+                    }
+                }
+            }
+        }
+    }
+
     private fun applyAlignedLayout(vw: Int, vh: Int) {
         if (vw <= 0 || vh <= 0) return
 
         val gameW = min(vw.toFloat(), vh * gameAspectRatio)
         val sideMarginPx = if (aspectFill) 0f else (vw - gameW) * 0.5f
-        val inPillarbox = !aspectFill && sideMarginPx >= dp(104f)
 
-        val visualPadPx = if (inPillarbox) {
-            min(dp(112f), sideMarginPx - dp(12f)).toInt().coerceAtLeast(dpInt(86f))
-        } else {
-            dpInt(94f)
+        // Three clean zero-overlap layout regimes:
+        //  1. Spacious 4:3 pillarbox (side >= 130dp): 2x2 grid + full 104dp compass pad inside black bars
+        //  2. Wide 16:9 pillarbox   (side >= 64dp):  1x4 vertical rail + fitted compass pad 100% inside bars
+        //  3. Full Wide edge-to-edge (side < 64dp):  1x4 slim rail + auto-hide floating left thumbstick
+        val spaciousBar = !aspectFill && sideMarginPx >= dp(130f)
+        val narrowBar   = !aspectFill && !spaciousBar && sideMarginPx >= dp(64f)
+        val inPillarbox = spaciousBar || narrowBar
+
+        val visualPadPx = when {
+            spaciousBar -> min(dp(106f), sideMarginPx - dp(12f)).toInt().coerceAtLeast(dpInt(84f))
+            narrowBar   -> min(dp(84f), sideMarginPx - dp(8f)).toInt().coerceAtLeast(dpInt(58f))
+            else        -> dpInt(92f)
         }
         val hitSlop = cameraPad.hitSlopPx
-        val btnSizePx = if (inPillarbox) {
-            min(dp(58f), (sideMarginPx - dp(16f)) * 0.5f).toInt().coerceAtLeast(dpInt(48f))
-        } else {
-            dpInt(52f)
+        val useVerticalRail = !spaciousBar
+        val btnSizePx = when {
+            spaciousBar -> min(dp(58f), (sideMarginPx - dp(18f)) * 0.5f).toInt().coerceAtLeast(dpInt(48f))
+            narrowBar   -> min(dp(52f), sideMarginPx - dp(10f)).toInt().coerceAtLeast(dpInt(44f))
+            else        -> dpInt(48f)
         }
-        val idleAlpha = if (inPillarbox) 0.94f else 0.78f
+        val padIdleAlpha = if (inPillarbox) 0.94f else 0.16f // Auto-hide floating ghost in Full Wide!
+        val btnIdleAlpha = if (inPillarbox) 0.94f else 0.62f
+
+        rebuildRightRail(useVerticalRail, btnSizePx)
 
         val padLp = cameraPad.layoutParams as LayoutParams
         padLp.width = visualPadPx + hitSlop * 2
@@ -276,38 +335,33 @@ class WwTouchControlsOverlay(
         val rightLp = rightGrid.layoutParams as LayoutParams
 
         if (inPillarbox) {
-            val leftCenter = ((sideMarginPx - visualPadPx) * 0.5f).toInt().coerceAtLeast(dpInt(6f))
-            val gridW = btnSizePx * 2 + dpInt(8f)
-            val rightCenter = ((sideMarginPx - gridW) * 0.5f).toInt().coerceAtLeast(dpInt(6f))
+            // Centered 100% inside the left & right black pillarbox bars -> ZERO map/minimap overlap!
+            val leftCenter = ((sideMarginPx - visualPadPx) * 0.5f).toInt().coerceAtLeast(dpInt(4f))
+            val railW = if (useVerticalRail) btnSizePx else (btnSizePx * 2 + dpInt(8f))
+            val rightCenter = ((sideMarginPx - railW) * 0.5f).toInt().coerceAtLeast(dpInt(4f))
             val hudBaseMargin = dpInt(20f)
             padLp.marginStart = (leftCenter - hitSlop).coerceAtLeast(0)
             padLp.bottomMargin = (hudBaseMargin - hitSlop).coerceAtLeast(0)
             rightLp.marginEnd = rightCenter
-            rightLp.bottomMargin = hudBaseMargin
+            rightLp.bottomMargin = dpInt(16f)
         } else {
-            // Sit cleanly above Westward II's bottom wooden HUD bar
-            val aboveHudMargin = (vh * 0.28f).toInt().coerceAtLeast(dpInt(104f))
-            padLp.marginStart = (dpInt(14f) - hitSlop).coerceAtLeast(0)
+            // Full Wide mode: auto-hide floating left pad sits cleanly above Minimap,
+            // slim 1x4 rail hugs the right edge above the bottom-right portrait.
+            val aboveHudMargin = (vh * 0.30f).toInt().coerceAtLeast(dpInt(110f))
+            padLp.marginStart = (dpInt(12f) - hitSlop).coerceAtLeast(0)
             padLp.bottomMargin = (aboveHudMargin - hitSlop).coerceAtLeast(0)
-            rightLp.marginEnd = dpInt(14f)
-            rightLp.bottomMargin = aboveHudMargin
+            rightLp.marginEnd = dpInt(8f)
+            rightLp.bottomMargin = (vh * 0.24f).toInt().coerceAtLeast(dpInt(92f))
         }
 
         cameraPad.layoutParams = padLp
-        cameraPad.idleAlpha = idleAlpha
-        cameraPad.alpha = idleAlpha
+        cameraPad.idleAlpha = padIdleAlpha
+        cameraPad.alpha = padIdleAlpha
 
-        val btns = listOf(btnHero, btnRotate, btnShift, btnOrder)
-        for (b in btns) {
-            (b.layoutParams as LinearLayout.LayoutParams).apply {
-                width = btnSizePx
-                height = btnSizePx
-            }
-        }
-        btnHero.idleAlpha = idleAlpha; btnHero.alpha = idleAlpha
-        btnRotate.idleAlpha = idleAlpha; btnRotate.alpha = idleAlpha
-        btnShift.idleAlpha = idleAlpha; btnShift.refreshAlpha()
-        btnOrder.idleAlpha = idleAlpha; btnOrder.refreshAlpha()
+        btnHero.idleAlpha = btnIdleAlpha; btnHero.alpha = btnIdleAlpha
+        btnRotate.idleAlpha = btnIdleAlpha; btnRotate.alpha = btnIdleAlpha
+        btnShift.idleAlpha = btnIdleAlpha; btnShift.refreshAlpha()
+        btnOrder.idleAlpha = btnIdleAlpha; btnOrder.refreshAlpha()
 
         rightGrid.layoutParams = rightLp
         requestLayout()
@@ -330,6 +384,9 @@ class WwTouchControlsOverlay(
         private var activePtrId = MotionEvent.INVALID_POINTER_ID
         private var knobNx = 0f
         private var knobNy = 0f
+        private var drawnKnobNx = 0f
+        private var drawnKnobNy = 0f
+        private var drawnLitMask = -1
         private var lastDx = 0
         private var lastDy = 0
         private var litMask = 0
@@ -382,6 +439,9 @@ class WwTouchControlsOverlay(
             activePtrId = MotionEvent.INVALID_POINTER_ID
             knobNx = 0f
             knobNy = 0f
+            drawnKnobNx = 0f
+            drawnKnobNy = 0f
+            drawnLitMask = -1
             litMask = 0
             alpha = idleAlpha
             if (lastDx != 0 || lastDy != 0) {
@@ -455,7 +515,15 @@ class WwTouchControlsOverlay(
                 lastDy = outDy
                 onVecChanged(outDx, outDy)
             }
-            invalidate()
+            // Throttle UI-thread Canvas redraws (only invalidate when puck moves >= ~1.5dp
+            // or cardinal direction changes) so 120Hz touch moves don't contend with GPU render.
+            val movedPx = hypot(((knobNx - drawnKnobNx) * maxR).toDouble(), ((knobNy - drawnKnobNy) * maxR).toDouble()).toFloat()
+            if (movedPx >= 1.5f * d || litMask != drawnLitMask) {
+                drawnKnobNx = knobNx
+                drawnKnobNy = knobNy
+                drawnLitMask = litMask
+                invalidate()
+            }
         }
 
         override fun onDraw(canvas: Canvas) {

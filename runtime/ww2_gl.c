@@ -327,6 +327,13 @@ static int glu_channels_for_format(GLenum fmt) {
 static int glu_build_2d_mipmaps(GLenum target, GLint internal_fmt, GLsizei w, GLsizei h,
                                 GLenum fmt, GLenum type, const void* data) {
     if (!data || w <= 0 || h <= 0) return 0;
+#ifdef WW_ANDROID_APP
+    // On Android (gl4es + LIBGL_MIPMAP=1), upload base level once and let the mobile GPU
+    // generate mipmaps in hardware (zero CPU downsampling loops / malloc spikes during panning!).
+    glTexImage2D(target, 0, internal_fmt, w, h, 0, fmt, type, data);
+    glGenerateMipmap(target);
+    return 0;
+#else
     if (type != GL_UNSIGNED_BYTE) {
         glTexImage2D(target, 0, internal_fmt, w, h, 0, fmt, type, data);
         return 0;
@@ -369,6 +376,7 @@ static int glu_build_2d_mipmaps(GLenum target, GLint internal_fmt, GLsizei w, GL
     }
     free(cur);
     return 0;
+#endif
 }
 
 static int glu_scale_image(GLenum fmt, GLsizei win, GLsizei hin, GLenum tin, const void* datain,
@@ -469,17 +477,45 @@ GL_FN(w_glViewport) {
 #ifndef WW_ANDROID_APP
         if (w != g_gl_w || h != g_gl_h) gl_resize_fbo(w, h);
 #else
-        if (w != g_gl_w || h != g_gl_h) {
-            g_gl_w = w;
-            g_gl_h = h;
-            ww2_android_gl_ensure_fbo(w, h);
+        int sc = atomic_load(&p->render_scale_pct);
+        if (sc != 75) sc = 100;
+        int fw = (w * sc) / 100;
+        int fh = (h * sc) / 100;
+        if (fw != g_gl_w || fh != g_gl_h) {
+            g_gl_w = fw;
+            g_gl_h = fh;
+            ww2_android_gl_ensure_fbo(fw, fh);
         }
 #endif
     }
+#ifdef WW_ANDROID_APP
+    {
+        int sc = atomic_load(&p->render_scale_pct);
+        if (sc == 75) {
+            x = (x * 75) / 100;
+            y = (y * 75) / 100;
+            w = (w * 75) / 100;
+            h = (h * 75) / 100;
+        }
+    }
+#endif
     glViewport(x, y, w, h);
     RET(4);
 }
-GL_FN(w_glScissor)      { glScissor(I(0), I(1), Z(2), Z(3)); RET(4); }
+GL_FN(w_glScissor) {
+    GLint x = I(0), y = I(1);
+    GLsizei w = Z(2), h = Z(3);
+#ifdef WW_ANDROID_APP
+    if (atomic_load(&p->render_scale_pct) == 75) {
+        x = (x * 75) / 100;
+        y = (y * 75) / 100;
+        w = (w * 75) / 100;
+        h = (h * 75) / 100;
+    }
+#endif
+    glScissor(x, y, w, h);
+    RET(4);
+}
 GL_FN(w_glDepthRange)   { glDepthRange((GLclampd)D(0), (GLclampd)D(2)); RET(4); }
 GL_FN(w_glClipPlane)    { glClipPlane(A(0), (const GLdouble*)P(1)); RET(2); }
 
@@ -488,7 +524,15 @@ GL_FN(w_glEnable)       { glEnable(A(0)); RET(1); }
 GL_FN(w_glDisable)      { glDisable(A(0)); RET(1); }
 GL_FN(w_glIsEnabled)    { RETV(1, glIsEnabled(A(0))); }
 GL_FN(w_glClear)        { glClear((GLbitfield)U(0)); RET(1); }
-GL_FN(w_glClearColor)   { glClearColor(F(0), F(1), F(2), F(3)); RET(4); }
+GL_FN(w_glClearColor) {
+    GLfloat r = F(0), g = F(1), b = F(2), a = F(3);
+    // In widescreen PlayGui, prevent bright white off-map void past terrain borders
+    if (p->in_gameplay_gui && p->screen_w > 1024 && r > 0.78f && g > 0.78f && b > 0.78f) {
+        r = 0.14f; g = 0.10f; b = 0.07f;
+    }
+    glClearColor(r, g, b, a);
+    RET(4);
+}
 GL_FN(w_glClearDepth)   { glClearDepth((GLclampd)D(0)); RET(2); }
 GL_FN(w_glClearStencil) { glClearStencil(I(0)); RET(1); }
 GL_FN(w_glClearAccum)   { glClearAccum(F(0), F(1), F(2), F(3)); RET(4); }
@@ -662,7 +706,15 @@ GL_FN(w_glPushName)     { glPushName(U(0)); RET(1); }
 GL_FN(w_glPopName)      { glPopName(); RET(0); }
 
 /* Queries */
-GL_FN(w_glGetError)     { RETV(0, glGetError()); }
+GL_FN(w_glGetError) {
+#ifdef WW_ANDROID_APP
+    // Avoid synchronous Adreno/Mali GPU pipeline stalls during terrain streaming
+    (void)p;
+    RETV(0, 0u);
+#else
+    RETV(0, glGetError());
+#endif
+}
 GL_FN(w_glGetIntegerv)  { glGetIntegerv(A(0), (GLint*)P(1)); RET(2); }
 GL_FN(w_glGetFloatv)    { glGetFloatv(A(0), (GLfloat*)P(1)); RET(2); }
 GL_FN(w_glGetDoublev)   { glGetDoublev(A(0), (GLdouble*)P(1)); RET(2); }

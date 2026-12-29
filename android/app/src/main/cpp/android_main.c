@@ -269,6 +269,7 @@ typedef struct {
     atomic_int cam_pad_dy;
     atomic_int cam_speed_pct;
     atomic_int wide_game_w;
+    atomic_int render_scale_pct;
     atomic_int load_stage;
 
     // EGL / GLES2 state owned strictly by game_thread_main:
@@ -556,12 +557,18 @@ void ww2_android_gl_ensure_context(void) {
     if (!g_app.gl4es_ready) {
         setenv("LIBGL_ES", "2", 0);
         setenv("LIBGL_FB", "0", 0);
+        setenv("LIBGL_GL", "15", 0);
         setenv("LIBGL_MIPMAP", "1", 0);
         setenv("LIBGL_NPOT", "2", 0);
         setenv("LIBGL_BATCH", "400", 0);
         setenv("LIBGL_NOERROR", "1", 0);
         setenv("LIBGL_FASTMATH", "1", 0);
-        setenv("LIBGL_USEVBO", "1", 0);
+        // Disable dynamic VBO reallocation (prevents 20-50ms Adreno 630 tiling stalls
+        // when panning reveals dynamic Torque terrain & particle vertex arrays!)
+        setenv("LIBGL_USEVBO", "0", 0);
+        setenv("LIBGL_VAO", "0", 0);
+        setenv("LIBGL_TEXSTREAM", "0", 0);
+        setenv("LIBGL_NOCLEAN", "1", 0);
         setenv("LIBGL_SILENTSTUB", "1", 0);
         initialize_gl4es();
         g_app.gl4es_ready = true;
@@ -628,8 +635,12 @@ void ww2_android_gl_swap_buffers(WWProcess* p) {
 
     int gw = (p && p->screen_w > 0) ? p->screen_w : 1024;
     int gh = (p && p->screen_h > 0) ? p->screen_h : 768;
-    if (g_app.fbo_w != gw || g_app.fbo_h != gh) {
-        create_or_resize_game_fbo(gw, gh);
+    int sc = p ? atomic_load(&p->render_scale_pct) : 100;
+    if (sc != 75) sc = 100;
+    int fw = (gw * sc) / 100;
+    int fh = (gh * sc) / 100;
+    if (g_app.fbo_w != fw || g_app.fbo_h != fh) {
+        create_or_resize_game_fbo(fw, fh);
     }
 
     // Fast-load VSync pacing: Torque's LoadingGui pumps ~2,500 local loopback datablock/object
@@ -874,6 +885,8 @@ static void* game_thread_main(void* arg) {
     int spd = atomic_load(&g_app.cam_speed_pct);
     atomic_store(&p->cam_speed_pct, spd > 0 ? spd : 45);
     atomic_store(&p->wide_game_w, atomic_load(&g_app.wide_game_w));
+    int rsc = atomic_load(&g_app.render_scale_pct);
+    atomic_store(&p->render_scale_pct, (rsc == 75) ? 75 : 100);
 
     if (!ww_process_load_image(p, img_buf, img_sz)) {
         free(img_buf);
@@ -1147,6 +1160,14 @@ Java_com_westward2_recomp_MainActivity_nativeSetWideGameWidth(JNIEnv* env, jobje
     w &= ~1;
     atomic_store(&g_app.wide_game_w, w);
     if (g_app.proc) atomic_store(&g_app.proc->wide_game_w, w);
+}
+
+JNIEXPORT void JNICALL
+Java_com_westward2_recomp_MainActivity_nativeSetRenderScale(JNIEnv* env, jobject thiz, jint pct) {
+    (void)env; (void)thiz;
+    int s = ((int)pct == 75) ? 75 : 100;
+    atomic_store(&g_app.render_scale_pct, s);
+    if (g_app.proc) atomic_store(&g_app.proc->render_scale_pct, s);
 }
 
 JNIEXPORT jint JNICALL

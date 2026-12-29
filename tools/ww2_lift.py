@@ -280,6 +280,30 @@ def main() -> int:
           f"(rtti={len(rtti)} tls={len(tls)}) optional={len(optional)} "
           f"(ptr_tables={len(ptr_tables)} cc={len(cc)})", flush=True)
 
+    # Verified native HLE wrappers for Westward II's hottest cdecl Torque string helpers
+    # (100% ABI-exact, verified directly against Westward_II.exe disassembly)
+    ww2_hle_bodies = {
+        0x005FEF70: (  # dStrlen(const char* s)
+            "    uint32_t s = mem_rd32(ctx->mem, ctx->esp + 4u);\n"
+            "    ctx->eax = s ? (uint32_t)strlen((const char*)(ctx->mem + s)) : 0u;\n"
+            "    (void)pop32(ctx); return;"
+        ),
+        0x005FEEE0: (  # dStrcmp(const char* a, const char* b) -> -1 / 0 / +1
+            "    uint32_t a = mem_rd32(ctx->mem, ctx->esp + 4u);\n"
+            "    uint32_t b = mem_rd32(ctx->mem, ctx->esp + 8u);\n"
+            "    int r = strcmp((const char*)(ctx->mem + a), (const char*)(ctx->mem + b));\n"
+            "    ctx->eax = (r < 0) ? 0xFFFFFFFFu : ((r > 0) ? 1u : 0u);\n"
+            "    (void)pop32(ctx); return;"
+        ),
+        0x005FEF40: (  # dStrcpy(char* dst, const char* src) -> dst
+            "    uint32_t d = mem_rd32(ctx->mem, ctx->esp + 4u);\n"
+            "    uint32_t s = mem_rd32(ctx->mem, ctx->esp + 8u);\n"
+            "    strcpy((char*)(ctx->mem + d), (const char*)(ctx->mem + s));\n"
+            "    ctx->eax = d;\n"
+            "    (void)pop32(ctx); return;"
+        ),
+    }
+
     before = snapshot(args.out / "exe")
     try:
         result = lift_module(
@@ -292,6 +316,9 @@ def main() -> int:
             optional_seeds=optional,
             securom_peepholes=False,
             allow_missing_seeds=True,
+            hle_bodies=ww2_hle_bodies,
+            inline_cookie_va=0x006EF98F,
+            cookie_global_va=0x0087FC80,
         )
     except RuntimeError as e:
         print(f"[ww2_lift] FAILED: {e}", file=sys.stderr)

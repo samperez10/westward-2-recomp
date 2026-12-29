@@ -26,6 +26,9 @@ static int g_pass = 0;
 void ww2_exe_dispatch(CpuContext* ctx, uint32_t va) {
     (void)ctx; (void)va;
 }
+void (*ww2_exe_resolve(uint32_t va))(CpuContext*) {
+    (void)va; return NULL;
+}
 void recomp_run_entry(CpuContext* ctx) {
     (void)ctx;
 }

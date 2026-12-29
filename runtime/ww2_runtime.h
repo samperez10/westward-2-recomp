@@ -112,6 +112,7 @@ static inline double xmm_sqrt_f64(double value) {
 
 /* Runtime dispatch & trap callbacks */
 void recomp_dispatch(CpuContext* ctx, uint32_t va);
+void recomp_dispatch_ic(CpuContext* ctx, uint32_t va, uint32_t* ic_va, void (**ic_fn)(CpuContext*));
 void recomp_dispatch_external(CpuContext* ctx, uint32_t va);
 void recomp_import_call(CpuContext* ctx, uint32_t iat_va, const char* dll, const char* sym);
 void recomp_unimplemented(CpuContext* ctx, uint32_t va, const char* msg);
@@ -948,6 +949,22 @@ static inline void op_cmpsd(CpuContext* ctx) {
 }
 static inline void op_repne_scasb(CpuContext* ctx) {
     uint8_t al = reg_get8l(ctx->eax);
+    if (__builtin_expect(!(ctx->eflags & RECOMP_FLAG_DF) && ctx->ecx > 0u, 1)) {
+        const uint8_t* base = ctx->mem + ctx->edi;
+        const uint8_t* hit = (const uint8_t*)memchr(base, (int)al, (size_t)ctx->ecx);
+        if (hit) {
+            uint32_t step = (uint32_t)(hit - base) + 1u;
+            ctx->edi += step;
+            ctx->ecx -= step;
+            (void)alu_sub8(ctx, al, al);
+        } else {
+            uint8_t last = base[ctx->ecx - 1u];
+            ctx->edi += ctx->ecx;
+            ctx->ecx = 0u;
+            (void)alu_sub8(ctx, al, last);
+        }
+        return;
+    }
     int32_t d = str_step(ctx, 1);
     while (ctx->ecx) {
         uint8_t b = mem_rd8(ctx->mem, ctx->edi);
@@ -1059,8 +1076,8 @@ static inline uint16_t fpu_fnstsw(const CpuContext* ctx) {
 
 static inline double fpu_round_cw(const CpuContext* ctx, double v) {
     uint16_t rc = (uint16_t)((ctx->fpu_cw >> 10) & 3u);
+    if (__builtin_expect(rc == 0u, 1)) return nearbyint(v);
     switch (rc) {
-        case 0: return nearbyint(v);
         case 1: return floor(v);
         case 2: return ceil(v);
         default: return trunc(v);

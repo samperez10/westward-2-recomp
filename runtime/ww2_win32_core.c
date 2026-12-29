@@ -653,6 +653,19 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
     if (strcasecmp(dll, "KERNEL32.DLL") == 0 || strcasecmp(dll, "KERNEL32") == 0 ||
         strcasecmp(dll, "unicows.dll") == 0 || strcasecmp(dll, "unicows") == 0) {
 
+        // Ultra-hot path: Torque invokes Enter/LeaveCriticalSection on every dMalloc/dFree
+        // (millions of times per session) plus GetTickCount & TlsGetValue every tick.
+        if (!strcmp(sym, "EnterCriticalSection") || !strcmp(sym, "LeaveCriticalSection")) {
+            ret_stdcall(c, 1, 0u);
+            return true;
+        }
+        if (!strcmp(sym, "GetTickCount")) { ret_stdcall(c, 0, ww_now_ms(p)); return true; }
+        if (!strcmp(sym, "TlsGetValue")) {
+            uint32_t idx = arg_u32(c, 0);
+            ret_stdcall(c, 1, (idx < WW_MAX_TLS) ? p->tls_values[idx] : 0u);
+            return true;
+        }
+
         if (!strcmp(sym, "GetProcessHeap")) { ret_stdcall(c, 0, 0x00010001u); return true; }
         if (!strcmp(sym, "HeapCreate")) { ret_stdcall(c, 3, 0x00010002u); return true; }
         if (!strcmp(sym, "HeapDestroy")) { ret_stdcall(c, 1, 1u); return true; }

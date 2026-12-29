@@ -766,12 +766,19 @@ class Lifter:
         return_const_vas: Optional[Dict[int, int]] = None,
         hook_vas: Optional[Set[int]] = None,
         fn_prefix: str = "",
+        hle_bodies: Optional[Dict[int, str]] = None,
+        inline_cookie_va: int = 0,
+        cookie_global_va: int = 0,
     ) -> None:
         self.fn_prefix = fn_prefix
         self.static_setjmp_va = static_setjmp_va
         self.static_longjmp_va = static_longjmp_va
         self.return_const_vas: Dict[int, int] = return_const_vas or {}
         self.hook_vas: Set[int] = set(hook_vas or ())
+        self.hle_bodies: Dict[int, str] = hle_bodies or {}
+        self.inline_cookie_va: int = inline_cookie_va
+        self.cookie_global_va: int = cookie_global_va
+        self.dead_flags_elided: int = 0
         self.code: CodeSpace = disc["code"]
         self.branch_info: Dict[int, Tuple[int, int]] = disc["branch_info"]
         self.securom_calls: Dict[int, Tuple[str, int, int, int]] = disc["securom_calls"]
@@ -912,7 +919,7 @@ class Lifter:
             return "32"
         raise ValueError(f"unsupported integer op size {sz}")
 
-    def lift_insn(self, insn: capstone.CsInsn, entry: int, owned_set: Set[int]) -> str:
+    def lift_insn(self, insn: capstone.CsInsn, entry: int, owned_set: Set[int], dead_flags: bool = False) -> str:
         m = insn.mnemonic
         ops = insn.operands
         va = insn.address
@@ -1110,6 +1117,18 @@ class Lifter:
         if m in ("add", "adc", "sub", "sbb"):
             sz = ops[0].size
             b = self.bits_suffix(sz)
+            if dead_flags and m in ("add", "sub"):
+                self.dead_flags_elided += 1
+                op_c = "+" if m == "add" else "-"
+                ctype = {1: "uint8_t", 2: "uint16_t", 4: "uint32_t"}[sz]
+                if ops[0].type == cx86.X86_OP_MEM:
+                    ea = self.mem_ea(ops[0])
+                    rhs = self.read_op(ops[1], sz)
+                    return f"{{ uint32_t _ea = {ea}; mem_wr{b}(ctx->mem, _ea, ({ctype})(mem_rd{b}(ctx->mem, _ea) {op_c} ({rhs}))); }}"
+                if sz == 4 and ops[0].type == cx86.X86_OP_REG and ops[0].reg in REG32_MAP:
+                    rname = REG32_MAP[ops[0].reg]
+                    return f"ctx->{rname} {op_c}= ({self.read_op(ops[1], 4)});"
+                return self.write_op(ops[0], f"({ctype})(({self.read_op(ops[0], sz)}) {op_c} ({self.read_op(ops[1], sz)}))", sz)
             if ops[0].type == cx86.X86_OP_MEM:
                 ea = self.mem_ea(ops[0])
                 rhs = self.read_op(ops[1], sz)
@@ -1130,6 +1149,19 @@ class Lifter:
             op_c = {"and": "&", "or": "|", "xor": "^"}[m]
             sz = ops[0].size
             b = self.bits_suffix(sz)
+            if dead_flags:
+                self.dead_flags_elided += 1
+                ctype = {1: "uint8_t", 2: "uint16_t", 4: "uint32_t"}[sz]
+                if m == "xor" and ops[0].type == cx86.X86_OP_REG and ops[1].type == cx86.X86_OP_REG and ops[0].reg == ops[1].reg:
+                    return self.write_op(ops[0], "0u", sz)
+                if ops[0].type == cx86.X86_OP_MEM:
+                    ea = self.mem_ea(ops[0])
+                    rhs = self.read_op(ops[1], sz)
+                    return f"{{ uint32_t _ea = {ea}; mem_wr{b}(ctx->mem, _ea, ({ctype})(mem_rd{b}(ctx->mem, _ea) {op_c} ({rhs}))); }}"
+                if sz == 4 and ops[0].type == cx86.X86_OP_REG and ops[0].reg in REG32_MAP:
+                    rname = REG32_MAP[ops[0].reg]
+                    return f"ctx->{rname} {op_c}= ({self.read_op(ops[1], 4)});"
+                return self.write_op(ops[0], f"({ctype})(({self.read_op(ops[0], sz)}) {op_c} ({self.read_op(ops[1], sz)}))", sz)
             if ops[0].type == cx86.X86_OP_MEM:
                 ea = self.mem_ea(ops[0])
                 rhs = self.read_op(ops[1], sz)
@@ -1140,6 +1172,23 @@ class Lifter:
         if m in ("inc", "dec", "neg"):
             sz = ops[0].size
             b = self.bits_suffix(sz)
+            if dead_flags:
+                self.dead_flags_elided += 1
+                ctype = {1: "uint8_t", 2: "uint16_t", 4: "uint32_t"}[sz]
+                if ops[0].type == cx86.X86_OP_MEM:
+                    ea = self.mem_ea(ops[0])
+                    expr = (f"(mem_rd{b}(ctx->mem, _ea) + 1u)" if m == "inc" else
+                            f"(mem_rd{b}(ctx->mem, _ea) - 1u)" if m == "dec" else
+                            f"(0u - mem_rd{b}(ctx->mem, _ea))")
+                    return f"{{ uint32_t _ea = {ea}; mem_wr{b}(ctx->mem, _ea, ({ctype}){expr}); }}"
+                if sz == 4 and ops[0].type == cx86.X86_OP_REG and ops[0].reg in REG32_MAP:
+                    rname = REG32_MAP[ops[0].reg]
+                    if m == "inc": return f"ctx->{rname} += 1u;"
+                    if m == "dec": return f"ctx->{rname} -= 1u;"
+                    return f"ctx->{rname} = 0u - ctx->{rname};"
+                rd = self.read_op(ops[0], sz)
+                expr = f"({rd} + 1u)" if m == "inc" else (f"({rd} - 1u)" if m == "dec" else f"(0u - ({rd}))")
+                return self.write_op(ops[0], f"({ctype}){expr}", sz)
             if ops[0].type == cx86.X86_OP_MEM:
                 ea = self.mem_ea(ops[0])
                 return f"{{ uint32_t _ea = {ea}; mem_wr{b}(ctx->mem, _ea, alu_{m}{b}(ctx, mem_rd{b}(ctx->mem, _ea))); }}"
@@ -1159,6 +1208,17 @@ class Lifter:
             sz = ops[0].size
             b = self.bits_suffix(sz)
             cnt = self.read_op(ops[1], 1) if len(ops) == 2 else "1u"
+            if dead_flags and fn in ("shl", "shr", "sar") and (len(ops) == 1 or ops[1].type == cx86.X86_OP_IMM):
+                cval = (ops[1].imm & 31) if len(ops) == 2 else 1
+                if cval == 0:
+                    self.dead_flags_elided += 1
+                    return "/* nop shift 0 */"
+                if sz == 4 and ops[0].type == cx86.X86_OP_REG and ops[0].reg in REG32_MAP:
+                    self.dead_flags_elided += 1
+                    rname = REG32_MAP[ops[0].reg]
+                    if fn == "shl": return f"ctx->{rname} <<= {cval}u;"
+                    if fn == "shr": return f"ctx->{rname} >>= {cval}u;"
+                    return f"ctx->{rname} = (uint32_t)((int32_t)ctx->{rname} >> {cval});"
             if ops[0].type == cx86.X86_OP_MEM:
                 ea = self.mem_ea(ops[0])
                 return f"{{ uint32_t _ea = {ea}; mem_wr{b}(ctx->mem, _ea, alu_{fn}{b}(ctx, mem_rd{b}(ctx->mem, _ea), (uint8_t)({cnt}))); }}"
@@ -1252,6 +1312,11 @@ class Lifter:
                         f"if (_jr == 0) {{ recomp_setjmp_save(ctx, mem_rd32(ctx->mem, ctx->esp), &_recomp_jb[{jidx}], 0x{nxt:08x}u); ctx->eax = 0u; }} "
                         f"else {{ recomp_setjmp_restore(ctx, _jr); }} }}"
                     )
+                if tgt == self.inline_cookie_va and self.inline_cookie_va != 0 and self.cookie_global_va != 0:
+                    return (
+                        f"if (__builtin_expect(ctx->ecx != mem_rd32(ctx->mem, 0x{self.cookie_global_va:08x}u), 0)) "
+                        f"{{ push32(ctx, 0x{nxt:08x}u); {self.fn_prefix}sub_{tgt:06x}(ctx); }}"
+                    )
                 if tgt in self.func_entries:
                     return f"push32(ctx, 0x{nxt:08x}u); {self.fn_prefix}sub_{tgt:06x}(ctx);"
                 return f"push32(ctx, 0x{nxt:08x}u); recomp_dispatch(ctx, 0x{tgt:08x}u);"
@@ -1272,7 +1337,12 @@ class Lifter:
                     )
                 _, _, cname = self.iat_map[disp_va]
                 return f"push32(ctx, 0x{nxt:08x}u); {cname}(ctx);"
-            return f"{{ uint32_t _t = {self.read_op(op0, 4)}; push32(ctx, 0x{nxt:08x}u); recomp_dispatch(ctx, _t); }}"
+            return (
+                f"{{ uint32_t _t = {self.read_op(op0, 4)}; push32(ctx, 0x{nxt:08x}u); "
+                f"static uint32_t _icv; static void (*_icf)(CpuContext*); "
+                f"if (__builtin_expect(_t == _icv && _t != 0u, 1)) {{ _icf(ctx); }} "
+                f"else {{ recomp_dispatch_ic(ctx, _t, &_icv, &_icf); }} }}"
+            )
 
         if m == "jmp":
             if va == self.static_longjmp_va:  # Final transfer from statically linked longjmp
@@ -1561,8 +1631,73 @@ class Lifter:
         self.unhandled[m] += 1
         return f'recomp_unimplemented(ctx, 0x{va:08x}u, "UNHANDLED {m} {insn.op_str}");'
 
+    # Conservative intra-block dead-flag analysis (never drops any live EFLAGS).
+    _FULL_FLAG_WRITERS = frozenset((
+        "cmp", "test", "add", "sub", "and", "or", "xor", "neg",
+        "fcomi", "fcomip", "fucomi", "fucomip",
+        "comiss", "ucomiss", "comisd", "ucomisd",
+        "sahf", "popfd", "popf",
+    ))
+    _NON_FLAG_READERS = frozenset((
+        "mov", "movzx", "movsx", "lea", "push", "pop", "pushad", "pushal",
+        "popad", "popal", "leave", "enter", "nop", "wait", "fwait", "fnop",
+        "xchg", "bswap", "cbw", "cwde", "cwd", "cdq", "not", "cld", "std",
+        "inc", "dec", "mul", "imul", "shl", "sal", "shr", "sar",
+        "fld", "fst", "fstp", "fild", "fist", "fistp", "fisttp",
+        "fadd", "faddp", "fiadd", "fsub", "fsubp", "fsubr", "fsubrp",
+        "fisub", "fisubr", "fmul", "fmulp", "fimul", "fdiv", "fdivp",
+        "fdivr", "fdivrp", "fidiv", "fidivr", "fchs", "fabs", "fsqrt",
+        "fsin", "fcos", "fsincos", "fptan", "fpatan", "fxch", "fldz",
+        "fld1", "fldpi", "fldl2t", "fldl2e", "fldlg2", "fldln2",
+        "fcom", "fcomp", "fcompp", "fucom", "fucomp", "fucompp", "ftst",
+        "fnstsw", "fstsw", "fnstcw", "fstcw", "fldcw", "ffree",
+        "fdecstp", "fincstp", "fscale", "f2xm1", "fyl2x", "fyl2xp1",
+        "frndint", "fprem", "fprem1",
+        "movq", "movd", "movaps", "movups", "movdqa", "movdqu", "movss",
+        "movsd", "addss", "subss", "mulss", "divss", "addsd", "subsd",
+        "mulsd", "divsd", "pxor", "por", "pand", "emms",
+    ))
+
+    def _compute_dead_flags(self, disasm_list: List[Optional[capstone.CsInsn]], vas: List[int], labels: Set[int]) -> List[bool]:
+        n = len(vas)
+        dead = [False] * n
+        flags_live = True
+        for idx in range(n - 1, -1, -1):
+            ins = disasm_list[idx]
+            if ins is None:
+                flags_live = True
+                continue
+            m = ins.mnemonic
+            if m.startswith("lock "):
+                m = m[5:]
+            # Check fallthrough continuity to next emitted instruction
+            if idx + 1 < n and vas[idx] + ins.size != vas[idx + 1]:
+                flags_live = True
+            if m in self._FULL_FLAG_WRITERS:
+                if not flags_live:
+                    dead[idx] = True
+                elif m in ("add", "sub") and len(ins.operands) == 2 and ins.operands[0].type == cx86.X86_OP_REG and ins.operands[0].reg == cx86.X86_REG_ESP and ins.operands[1].type == cx86.X86_OP_IMM:
+                    # Stack pointer adjustment (add/sub esp, imm) never feeds EFLAGS readers
+                    dead[idx] = True
+                flags_live = False
+            elif m in ("inc", "dec", "shl", "sal", "shr", "sar"):
+                if not flags_live:
+                    dead[idx] = True
+            elif m not in self._NON_FLAG_READERS:
+                flags_live = True
+            if vas[idx] in labels:
+                flags_live = True
+        return dead
+
     def lift_function(self, entry: int) -> Tuple[str, int]:
         fp = self.fn_prefix
+        if entry in self.hle_bodies:
+            return (
+                f"void {fp}sub_{entry:06x}(CpuContext* ctx) {{\n"
+                f"{self.hle_bodies[entry]}\n"
+                f"}}",
+                1,
+            )
         if entry in self.return_const_vas:
             val = self.return_const_vas[entry]
             return (
@@ -1603,6 +1738,14 @@ class Lifter:
                 if ret_va in owned_set:
                     labels.add(ret_va)
 
+        # Pre-disassemble non-SecuROM instructions once for backward dead-flag analysis
+        disasm_list: List[Optional[capstone.CsInsn]] = [None] * len(vas)
+        for idx, va in enumerate(vas):
+            if va not in self.securom_calls:
+                sz = self.code.get_insn_size(va)
+                disasm_list[idx] = next(self.md.disasm(self.code.slice_mv(va, sz), va, count=1))
+        dead_flags_list = self._compute_dead_flags(disasm_list, vas, labels)
+
         for idx, va in enumerate(vas):
             if va in labels:
                 body_lines.append(f"L_{va:06x}:")
@@ -1642,10 +1785,9 @@ class Lifter:
                         body_lines.append(f"    recomp_dispatch(ctx, 0x{sc_ret:08x}u); return;")
                 continue
 
-            sz = self.code.get_insn_size(va)
-            insn = next(self.md.disasm(self.code.slice_mv(va, sz), va, count=1))
+            insn = disasm_list[idx]
             try:
-                stmt = self.lift_insn(insn, entry, owned_set)
+                stmt = self.lift_insn(insn, entry, owned_set, dead_flags=dead_flags_list[idx])
             except ValueError as exc:
                 self.unhandled[f"{insn.mnemonic}({exc})"] += 1
                 stmt = f'recomp_unimplemented(ctx, 0x{va:08x}u, "UNHANDLED {insn.mnemonic} {insn.op_str}");'
@@ -1711,6 +1853,9 @@ def lift_module(
     optional_seeds=None,
     securom_peepholes=True,
     allow_missing_seeds=False,
+    hle_bodies=None,
+    inline_cookie_va=0,
+    cookie_global_va=0,
 ):
     disc = discover_image(pe, seeds, fn_prefix=fn_prefix,
                           securom_peepholes=securom_peepholes,
@@ -1729,6 +1874,9 @@ def lift_module(
         return_const_vas=return_const_vas,
         hook_vas=hook_vas,
         fn_prefix=fn_prefix,
+        hle_bodies=hle_bodies,
+        inline_cookie_va=inline_cookie_va,
+        cookie_global_va=cookie_global_va,
     )
     base = pe.OPTIONAL_HEADER.ImageBase
     size_of_image = pe.OPTIONAL_HEADER.SizeOfImage
@@ -1858,13 +2006,13 @@ def lift_module(
         disp_lines += [
             "};",
             "",
-            "static DispatchEntry s_dcache[16384];",
+            "/* L1-cache-resident direct-mapped dispatch cache (2048 * 16B = 32 KB) */",
+            "static DispatchEntry s_dcache[2048];",
             "",
-            f"void {prefix}_{module}_dispatch(CpuContext* ctx, uint32_t va) {{",
-            "    uint32_t slot = ((va >> 2) ^ (va >> 16)) & 16383u;",
+            f"void (*{prefix}_{module}_resolve(uint32_t va))(CpuContext*) {{",
+            "    uint32_t slot = ((va >> 2) ^ (va >> 13)) & 2047u;",
             "    if (__builtin_expect(va != 0u && s_dcache[slot].va == va, 1)) {",
-            "        s_dcache[slot].fn(ctx);",
-            "        return;",
+            "        return s_dcache[slot].fn;",
             "    }",
             f"    uint32_t lo = 0, hi = {len(all_entries)}u;",
             "    while (lo < hi) {",
@@ -1873,11 +2021,19 @@ def lift_module(
             "        if (mva == va) {",
             "            s_dcache[slot].va = va;",
             "            s_dcache[slot].fn = k_dispatch[mid].fn;",
-            "            k_dispatch[mid].fn(ctx);",
-            "            return;",
+            "            return k_dispatch[mid].fn;",
             "        }",
             "        if (mva < va) lo = mid + 1u;",
             "        else hi = mid;",
+            "    }",
+            "    return (void (*)(CpuContext*))0;",
+            "}",
+            "",
+            f"void {prefix}_{module}_dispatch(CpuContext* ctx, uint32_t va) {{",
+            f"    void (*fn)(CpuContext*) = {prefix}_{module}_resolve(va);",
+            "    if (__builtin_expect(fn != (void (*)(CpuContext*))0, 1)) {",
+            "        fn(ctx);",
+            "        return;",
             "    }",
             "    recomp_dispatch_external(ctx, va);",
             "}",
@@ -1911,6 +2067,7 @@ def lift_module(
         "functions": len(sorted_entries),
         "securom_calls_lifted": len(disc["securom_calls"]),
         "emitted_instructions": total_emitted_insns,
+        "dead_flags_elided": lifter.dead_flags_elided,
         "tus": num_tus,
         "simd_emitted": dict(lifter.simd_emitted),
         "unhandled_mnemonics": dict(lifter.unhandled),

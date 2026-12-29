@@ -64,15 +64,16 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         private const val STATE_PLACING_BLDG = 1 shl 6
 
         private const val PREFS_NAME = "westward2_prefs"
-        private const val PREF_VIEW_MODE = "view_mode"
+        private const val PREF_VIEW_MODE = "view_mode_v2"
+        private const val PREF_PERF_MODE = "perf_mode"
         private const val PREF_TOUCH_PAD = "touch_pad_enabled"
         private const val PREF_CAM_SPEED = "cam_speed_level"
         private const val PREF_MUTED = "muted"
         private const val PREF_SHOW_FPS = "show_fps"
 
-        private const val VIEW_WIDE_16_9  = 0 // 1366x768 in-game Hor+, 1024x768 menus
-        private const val VIEW_FULL_WIDE  = 1 // device-aspect up to 1600x768 in-game Hor+, 1024x768 menus
-        private const val VIEW_CLASSIC_43 = 2 // 1024x768 everywhere
+        private const val VIEW_CLASSIC_43 = 0 // Default: original 1024x768 everywhere
+        private const val VIEW_WIDE_16_9  = 1 // 1366x768 in-game Hor+, 1024x768 menus
+        private const val VIEW_FULL_WIDE  = 2 // device-aspect up to 1600x768 in-game Hor+, 1024x768 menus
 
         private val CAM_SPEED_PCT = intArrayOf(28, 45, 70) // Slow, Normal, Fast
 
@@ -99,7 +100,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var splashFadingOut = false
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private var viewMode = VIEW_WIDE_16_9
+    private var viewMode = VIEW_CLASSIC_43
     private var currentGameWidth = 1024
     private var touchPadEnabled = true
     private var showFps = false
@@ -283,7 +284,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         WindowCompat.setDecorFitsSystemWindows(window, false)
 
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val savedViewMode = prefs.getInt(PREF_VIEW_MODE, VIEW_WIDE_16_9).coerceIn(0, 2)
+        val savedViewMode = prefs.getInt(PREF_VIEW_MODE, VIEW_CLASSIC_43).coerceIn(0, 2)
+        val savedPerfMode = prefs.getBoolean(PREF_PERF_MODE, false)
         val savedTouchPad = prefs.getBoolean(PREF_TOUCH_PAD, true)
         val savedCamSpeed = prefs.getInt(PREF_CAM_SPEED, 1).coerceIn(0, 2)
         val savedMuted = prefs.getBoolean(PREF_MUTED, false)
@@ -292,6 +294,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         touchPadEnabled = savedTouchPad
         nativeSetAspectFill(false) // Never stretch! Widescreen uses true native Hor+ resolution.
         applyViewMode(savedViewMode)
+        nativeSetRenderScale(if (savedPerfMode) 75 else 100)
         nativeSetCameraSpeed(CAM_SPEED_PCT[savedCamSpeed])
         nativeSetMuted(savedMuted)
 
@@ -416,6 +419,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         quickMenu = WwQuickMenuOverlay(
             context = this,
             initialViewMode = savedViewMode,
+            initialPerfMode = savedPerfMode,
             initialTouchPad = savedTouchPad,
             initialCamSpeedLevel = savedCamSpeed,
             initialMuted = savedMuted,
@@ -425,6 +429,10 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 viewMode = idx
                 prefs.edit().putInt(PREF_VIEW_MODE, idx).apply()
                 applyViewMode(idx)
+            },
+            onTogglePerfMode = { enabled ->
+                prefs.edit().putBoolean(PREF_PERF_MODE, enabled).apply()
+                nativeSetRenderScale(if (enabled) 75 else 100)
             },
             onToggleTouchPad = { enabled ->
                 touchPadEnabled = enabled
@@ -833,7 +841,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private fun computeWideTargetWidth(mode: Int): Int {
         return when (mode) {
-            VIEW_CLASSIC_43 -> 0
+            VIEW_WIDE_16_9 -> 1366 // true 16:9 Hor+ widescreen in-game, crisp 4:3 in menus
             VIEW_FULL_WIDE -> {
                 val dm = resources.displayMetrics
                 val lw = max(dm.widthPixels, dm.heightPixels).toFloat()
@@ -841,7 +849,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 val target = ((lw / lh) * 768f).toInt().coerceIn(1280, 1600)
                 target and 1.inv()
             }
-            else -> 1366 // VIEW_WIDE_16_9: true 16:9 Hor+ widescreen in-game, crisp 4:3 in menus
+            else -> 0 // VIEW_CLASSIC_43: original 1024x768 everywhere
         }
     }
 
@@ -1290,6 +1298,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private external fun nativeSetCameraPadVec(dx: Int, dy: Int)
     private external fun nativeSetCameraSpeed(pct: Int)
     private external fun nativeSetWideGameWidth(width: Int)
+    private external fun nativeSetRenderScale(pct: Int)
     private external fun nativeGetGameWidth(): Int
     private external fun nativeGetImeText(): String
     private external fun nativeIsPointInImeBox(vx: Float, vy: Float): Boolean
