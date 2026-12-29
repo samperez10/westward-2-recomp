@@ -786,27 +786,39 @@ static inline uint32_t alu_imul32(CpuContext* ctx, uint32_t a, uint32_t b) {
 }
 
 static inline void alu_div8(CpuContext* ctx, uint8_t op) {
+    if (__builtin_expect(op == 0u, 0)) { recomp_unimplemented(ctx, 0u, "integer divide by zero (div8)"); return; }
     uint16_t num = reg_get16(ctx->eax);
     reg_set8l(&ctx->eax, (uint8_t)(num / op)); reg_set8h(&ctx->eax, (uint8_t)(num % op));
 }
 static inline void alu_div16(CpuContext* ctx, uint16_t op) {
+    if (__builtin_expect(op == 0u, 0)) { recomp_unimplemented(ctx, 0u, "integer divide by zero (div16)"); return; }
     uint32_t num = ((uint32_t)reg_get16(ctx->edx) << 16) | reg_get16(ctx->eax);
     reg_set16(&ctx->eax, (uint16_t)(num / op)); reg_set16(&ctx->edx, (uint16_t)(num % op));
 }
 static inline void alu_div32(CpuContext* ctx, uint32_t op) {
+    if (__builtin_expect(op == 0u, 0)) { recomp_unimplemented(ctx, 0u, "integer divide by zero (div32)"); return; }
     uint64_t num = ((uint64_t)ctx->edx << 32) | ctx->eax;
     ctx->eax = (uint32_t)(num / op); ctx->edx = (uint32_t)(num % op);
 }
 static inline void alu_idiv8(CpuContext* ctx, uint8_t op) {
-    int16_t num = (int16_t)reg_get16(ctx->eax); int8_t d = (int8_t)op;
+    int8_t d = (int8_t)op;
+    if (__builtin_expect(d == 0, 0)) { recomp_unimplemented(ctx, 0u, "integer divide by zero (idiv8)"); return; }
+    int16_t num = (int16_t)reg_get16(ctx->eax);
+    if (__builtin_expect(num == INT16_MIN && d == -1, 0)) { reg_set8l(&ctx->eax, 0x80u); reg_set8h(&ctx->eax, 0u); return; }
     reg_set8l(&ctx->eax, (uint8_t)(int8_t)(num / d)); reg_set8h(&ctx->eax, (uint8_t)(int8_t)(num % d));
 }
 static inline void alu_idiv16(CpuContext* ctx, uint16_t op) {
-    int32_t num = (int32_t)(((uint32_t)reg_get16(ctx->edx) << 16) | reg_get16(ctx->eax)); int16_t d = (int16_t)op;
+    int16_t d = (int16_t)op;
+    if (__builtin_expect(d == 0, 0)) { recomp_unimplemented(ctx, 0u, "integer divide by zero (idiv16)"); return; }
+    int32_t num = (int32_t)(((uint32_t)reg_get16(ctx->edx) << 16) | reg_get16(ctx->eax));
+    if (__builtin_expect(num == INT32_MIN && d == -1, 0)) { reg_set16(&ctx->eax, 0x8000u); reg_set16(&ctx->edx, 0u); return; }
     reg_set16(&ctx->eax, (uint16_t)(int16_t)(num / d)); reg_set16(&ctx->edx, (uint16_t)(int16_t)(num % d));
 }
 static inline void alu_idiv32(CpuContext* ctx, uint32_t op) {
-    int64_t num = (int64_t)(((uint64_t)ctx->edx << 32) | ctx->eax); int32_t d = (int32_t)op;
+    int32_t d = (int32_t)op;
+    if (__builtin_expect(d == 0, 0)) { recomp_unimplemented(ctx, 0u, "integer divide by zero (idiv32)"); return; }
+    int64_t num = (int64_t)(((uint64_t)ctx->edx << 32) | ctx->eax);
+    if (__builtin_expect(num == INT64_MIN && d == -1, 0)) { ctx->eax = 0x80000000u; ctx->edx = 0u; return; }
     ctx->eax = (uint32_t)(int32_t)(num / d); ctx->edx = (uint32_t)(int32_t)(num % d);
 }
 
@@ -950,18 +962,28 @@ static inline void op_cmpsd(CpuContext* ctx) {
 static inline void op_repne_scasb(CpuContext* ctx) {
     uint8_t al = reg_get8l(ctx->eax);
     if (__builtin_expect(!(ctx->eflags & RECOMP_FLAG_DF) && ctx->ecx > 0u, 1)) {
-        const uint8_t* base = ctx->mem + ctx->edi;
-        const uint8_t* hit = (const uint8_t*)memchr(base, (int)al, (size_t)ctx->ecx);
-        if (hit) {
-            uint32_t step = (uint32_t)(hit - base) + 1u;
-            ctx->edi += step;
-            ctx->ecx -= step;
-            (void)alu_sub8(ctx, al, al);
-        } else {
-            uint8_t last = base[ctx->ecx - 1u];
-            ctx->edi += ctx->ecx;
-            ctx->ecx = 0u;
-            (void)alu_sub8(ctx, al, last);
+        // Scan in bounded <=64 KB chunks clamped to 4 GB arena end (safe under Bionic FORTIFY!)
+        while (ctx->ecx > 0u) {
+            uint32_t max_rem = 0xFFFFFFFFu - ctx->edi;
+            uint32_t chunk = ctx->ecx;
+            if (chunk > 65536u) chunk = 65536u;
+            if (chunk > max_rem + 1u && max_rem < 65535u) chunk = max_rem + 1u;
+            const uint8_t* base = ctx->mem + ctx->edi;
+            const uint8_t* hit = (const uint8_t*)memchr(base, (int)al, (size_t)chunk);
+            if (hit) {
+                uint32_t step = (uint32_t)(hit - base) + 1u;
+                ctx->edi += step;
+                ctx->ecx -= step;
+                (void)alu_sub8(ctx, al, al);
+                return;
+            }
+            uint8_t last = base[chunk - 1u];
+            ctx->edi += chunk;
+            ctx->ecx -= chunk;
+            if (ctx->ecx == 0u) {
+                (void)alu_sub8(ctx, al, last);
+                return;
+            }
         }
         return;
     }

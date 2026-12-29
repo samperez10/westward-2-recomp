@@ -344,8 +344,10 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 orderHeld = held
             },
             onRotateTap = {
-                nativeKey('R'.code, true)
-                nativeKey('R'.code, false)
+                if (placingBuilding && canRotateBuilding) {
+                    nativeKey('R'.code, true)
+                    nativeKey('R'.code, false)
+                }
             },
             onHeroTap = {
                 nativeKey(0x70, true) // VK_F1
@@ -501,6 +503,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         })
 
         val saveDir = File(filesDir, "saves").apply { mkdirs() }
+        checkAndShowPreviousCrashReport(File(saveDir, "last_crash.txt"))
         nativeStart(assets, saveDir.absolutePath)
 
         if ((nativeGetUiState() and STATE_FIRST_FRAME) != 0) {
@@ -1247,6 +1250,39 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
         try { latch.await() } catch (_: InterruptedException) {}
         return result.get()
+    }
+
+    private fun checkAndShowPreviousCrashReport(crashFile: File) {
+        if (!crashFile.exists() || crashFile.length() <= 0L) return
+        val trace = try {
+            crashFile.readText().trim()
+        } catch (_: Exception) {
+            ""
+        }
+        try { crashFile.delete() } catch (_: Exception) {}
+        if (trace.isEmpty()) return
+        mainHandler.post {
+            val box = ScrollView(this).apply {
+                val pad = (16 * resources.displayMetrics.density).toInt()
+                setPadding(pad, pad / 2, pad, pad / 2)
+                addView(TextView(this@MainActivity).apply {
+                    text = trace
+                    typeface = Typeface.MONOSPACE
+                    setTextIsSelectable(true)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                })
+            }
+            AlertDialog.Builder(this)
+                .setTitle("Previous Session Crash Report")
+                .setView(box)
+                .setNeutralButton("Copy Diagnostics") { _, _ ->
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("WW2Crash", trace))
+                    Toast.makeText(this, "Copied crash report to clipboard", Toast.LENGTH_SHORT).show()
+                }
+                .setPositiveButton("Continue", null)
+                .show()
+        }
     }
 
     @Suppress("unused") // Called from JNI on fatal recomp_unimplemented() trap

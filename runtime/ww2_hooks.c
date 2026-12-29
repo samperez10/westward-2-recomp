@@ -52,21 +52,29 @@
 #define WW2_VA_WINDOW_W           0x00991834u
 #define WW2_VA_WINDOW_H           0x00991838u
 
-static inline bool va_readable(uint32_t va, uint32_t sz) {
-    if (va == 0u || va + sz < va) return false;
-    if (va >= 0x00400000u && va + sz <= 0x00A12000u) return true;
-    if (va >= WW_HEAP_START && va + sz <= WW_HEAP_LIMIT) return true;
+bool ww2_hooks_va_readable(const WWProcess* p, uint32_t va, uint32_t sz) {
+    if (!p || va == 0u || va + sz < va) return false;
+    // Exact mapped PE section ranges of Westward_II.exe (excluding unmapped 0x400000 header & 0x9C7458 gap)
+    if (va >= 0x00401000u && va + sz <= 0x009C7458u) return true;
+    if (va >= 0x009C8000u && va + sz <= 0x00A12000u) return true;
+    uint32_t heap_hi = (p->heap_next > WW_HEAP_START && p->heap_next <= WW_HEAP_LIMIT)
+        ? p->heap_next : WW_HEAP_START;
+    if (va >= WW_HEAP_START && va + sz <= heap_hi) return true;
     if (va >= WW_STACK_BASE && va + sz <= WW_STACK_TOP) return true;
     return false;
 }
 
+static inline bool va_readable(const WWProcess* p, uint32_t va, uint32_t sz) {
+    return ww2_hooks_va_readable(p, va, sz);
+}
+
 static bool read_sim_name(WWProcess* p, uint32_t obj_va, char* out, size_t cap) {
     out[0] = '\0';
-    if (!va_readable(obj_va, 0x24u)) return false;
+    if (!va_readable(p, obj_va, 0x24u)) return false;
     uint32_t name_va = mem_rd32(p->cpu.mem, obj_va + 0x08u);
-    if (!va_readable(name_va, 1u)) return false;
+    if (!va_readable(p, name_va, 1u)) return false;
     size_t i = 0;
-    while (i + 1 < cap && va_readable(name_va + (uint32_t)i, 1u)) {
+    while (i + 1 < cap && va_readable(p, name_va + (uint32_t)i, 1u)) {
         uint8_t c = mem_rd8(p->cpu.mem, name_va + (uint32_t)i);
         if (!c) break;
         if (c < 0x20u || c >= 0x7Fu) { out[0] = '\0'; return false; }
@@ -77,7 +85,7 @@ static bool read_sim_name(WWProcess* p, uint32_t obj_va, char* out, size_t cap) 
 }
 
 static bool is_text_edit_ctrl(WWProcess* p, uint32_t ctrl_va) {
-    if (!va_readable(ctrl_va, 0x88u)) return false;
+    if (!va_readable(p, ctrl_va, 0x88u)) return false;
     uint32_t vt = mem_rd32(p->cpu.mem, ctrl_va);
     return vt == WW2_VA_GUITEXTEDIT_VTABLE || vt == WW2_VA_SLTEXTEDIT_VTABLE;
 }
@@ -122,15 +130,15 @@ void ww2_hooks_reset(void) {
  * (verified in client/ui/playGui.gui.dso & client/scripts/client_building.cs.dso).
  * Cached once per PlayGui instance so per-frame checking is O(1). */
 static void scan_rotate_buttons_recursive(WWProcess* p, uint32_t node_va, int depth) {
-    if (depth > 4 || !va_readable(node_va, 0x44u)) return;
+    if (depth > 4 || !va_readable(p, node_va, 0x44u)) return;
     if (g_rot_btn_va[0] && g_rot_btn_va[1] && g_rot_btn_va[2]) return;
     uint8_t* mem = p->cpu.mem;
     int32_t count = (int32_t)mem_rd32(mem, node_va + 0x38u);
     uint32_t list_va = mem_rd32(mem, node_va + 0x40u);
-    if (count <= 0 || count > 256 || !va_readable(list_va, (uint32_t)count * 4u)) return;
+    if (count <= 0 || count > 256 || !va_readable(p, list_va, (uint32_t)count * 4u)) return;
     for (int32_t i = 0; i < count; i++) {
         uint32_t cva = mem_rd32(mem, list_va + (uint32_t)i * 4u);
-        if (!va_readable(cva, 0x44u)) continue;
+        if (!va_readable(p, cva, 0x44u)) continue;
         char cname[64];
         if (read_sim_name(p, cva, cname, sizeof(cname))) {
             if (strcmp(cname, "BuildingRotate1") == 0)      g_rot_btn_va[0] = cva;
@@ -152,7 +160,7 @@ static bool query_can_rotate_building(WWProcess* p, uint32_t play_va) {
     uint8_t* mem = p->cpu.mem;
     for (int i = 0; i < 3; i++) {
         uint32_t bva = g_rot_btn_va[i];
-        if (va_readable(bva, 0x128u)) {
+        if (va_readable(p, bva, 0x128u)) {
             uint8_t vis  = mem_rd8(mem, bva + 0x6cu);
             uint8_t dis  = mem_rd8(mem, bva + 0x124u);
             uint8_t lock = mem_rd8(mem, bva + 0x125u);
@@ -166,10 +174,10 @@ static bool query_can_rotate_building(WWProcess* p, uint32_t play_va) {
 
 /* Mirror Torque's Platform::setWindowSize (sub_601540) verbatim so SLImage / SLTextImage
  * sprite draw dimensions (gIconScaleX/Y) stay 1:1 synchronized with resized mBounds hitboxes! */
-static void ww2_set_window_size_and_scales(uint8_t* mem, int32_t w, int32_t h) {
+static void ww2_set_window_size_and_scales(WWProcess* p, uint8_t* mem, int32_t w, int32_t h) {
     mem_wr32(mem, WW2_VA_WINDOW_W, (uint32_t)w);
     mem_wr32(mem, WW2_VA_WINDOW_H, (uint32_t)h);
-    if (va_readable(WW2_VA_TEXT_SCALE_X, 0x20u)) {
+    if (va_readable(p, WW2_VA_TEXT_SCALE_X, 0x20u)) {
         float base_tw = mem_rd_f32(mem, WW2_VA_TEXT_BASE_W);
         float base_th = mem_rd_f32(mem, WW2_VA_TEXT_BASE_H);
         float base_iw = mem_rd_f32(mem, WW2_VA_ICON_BASE_W);
@@ -253,7 +261,7 @@ static void compute_ctrl_global_rect(WWProcess* p, uint32_t ctrl_va, uint32_t ca
     int32_t gh = (int32_t)mem_rd32(mem, ctrl_va + 0x84u);
     uint32_t cur = mem_rd32(mem, ctrl_va + 0x04u);
     for (int depth = 0; depth < 16 && cur != 0u && cur != canvas_va; depth++) {
-        if (!va_readable(cur, 0x88u)) break;
+        if (!va_readable(p, cur, 0x88u)) break;
         gx += (int32_t)mem_rd32(mem, cur + 0x78u);
         gy += (int32_t)mem_rd32(mem, cur + 0x7cu);
         cur = mem_rd32(mem, cur + 0x04u);
@@ -264,11 +272,11 @@ static void compute_ctrl_global_rect(WWProcess* p, uint32_t ctrl_va, uint32_t ca
 /* Extract live ASCII/UTF-8 text from Torque's GuiTextEditCtrl StringBuffer (+0x4e8/+0x4f0). */
 static void read_text_edit_buffer(WWProcess* p, uint32_t ctrl_va, char* out, size_t cap) {
     out[0] = '\0';
-    if (!va_readable(ctrl_va, 0x4f4u)) return;
+    if (!va_readable(p, ctrl_va, 0x4f4u)) return;
     uint8_t* mem = p->cpu.mem;
     int32_t count = (int32_t)mem_rd32(mem, ctrl_va + 0x4e8u);
     uint32_t buf_va = mem_rd32(mem, ctrl_va + 0x4f0u);
-    if (count <= 1 || count > 1024 || !va_readable(buf_va, (uint32_t)count * 2u)) return;
+    if (count <= 1 || count > 1024 || !va_readable(p, buf_va, (uint32_t)count * 2u)) return;
     size_t pos = 0;
     for (int32_t i = 0; i < count - 1 && pos + 1 < cap; i++) {
         uint16_t ch = mem_rd16(mem, buf_va + (uint32_t)i * 2u);
@@ -295,7 +303,7 @@ static void ww2_hooks_sync_widescreen(WWProcess* p, uint32_t canvas_va) {
     uint32_t root_va = 0u;
     int32_t count = (int32_t)mem_rd32(mem, canvas_va + 0x38u);
     uint32_t list_va = mem_rd32(mem, canvas_va + 0x40u);
-    if (count > 0 && count <= 32 && va_readable(list_va, 4u)) {
+    if (count > 0 && count <= 32 && va_readable(p, list_va, 4u)) {
         root_va = mem_rd32(mem, list_va);
         char rname[64] = "";
         if (read_sim_name(p, root_va, rname, sizeof(rname)) && strcmp(rname, "PlayGui") == 0) {
@@ -310,7 +318,7 @@ static void ww2_hooks_sync_widescreen(WWProcess* p, uint32_t canvas_va) {
     // Only activate once Torque has initialized its normal 1024x768 window
     if (cur_win_h < 480) return;
 
-    if (on_play_root && desired_w > 1024 && va_readable(root_va, 0x1f8u)) {
+    if (on_play_root && desired_w > 1024 && va_readable(p, root_va, 0x1f8u)) {
         if (g_wide_play_va != root_va) {
             g_wide_play_va = root_va;
             g_base_play_fov_rad = 0.0f;
@@ -326,7 +334,7 @@ static void ww2_hooks_sync_widescreen(WWProcess* p, uint32_t canvas_va) {
         float base_rad = g_base_play_fov_rad;
         if (base_rad > 0.1f) {
             if (cur_win_w != desired_w || g_wide_applied_w != desired_w) {
-                ww2_set_window_size_and_scales(mem, desired_w, cur_win_h);
+                ww2_set_window_size_and_scales(p, mem, desired_w, cur_win_h);
                 g_wide_applied_w = desired_w;
             }
             p->screen_w = desired_w;
@@ -340,12 +348,12 @@ static void ww2_hooks_sync_widescreen(WWProcess* p, uint32_t canvas_va) {
         }
     } else {
         // Non-PlayGui screen (or Classic 4:3 selected): keep crisp unstretched 1024x768
-        if (on_play_root && va_readable(root_va, 0x1e0u) && g_wide_applied_w > 1024) {
+        if (on_play_root && va_readable(p, root_va, 0x1e0u) && g_wide_applied_w > 1024) {
             mem_wr_f32(mem, root_va + 0x1dcu, 0.0f);
         }
         if (g_wide_applied_w > 1024 || cur_win_w != 1024) {
             if (cur_win_w > 1024 && desired_w == 1024) {
-                ww2_set_window_size_and_scales(mem, 1024, 768);
+                ww2_set_window_size_and_scales(p, mem, 1024, 768);
                 p->screen_w = 1024;
                 p->screen_h = 768;
             }
@@ -361,7 +369,7 @@ void ww2_hooks_pre_render(WWProcess* p) {
     if (!p || !p->cpu.mem) return;
     uint8_t* mem = p->cpu.mem;
     uint32_t canvas_va = mem_rd32(mem, WW2_VA_CANVAS_PTR);
-    if (!va_readable(canvas_va, 0x104u)) return;
+    if (!va_readable(p, canvas_va, 0x104u)) return;
     ww2_hooks_sync_widescreen(p, canvas_va);
     if (p->touch_mode && !p->hw_mouse_active) {
         mem_wr8(mem, canvas_va + 0xfdu, 0u);
@@ -379,7 +387,7 @@ void ww2_hooks_tick(WWProcess* p) {
 
     uint8_t* mem = p->cpu.mem;
     uint32_t canvas_va = mem_rd32(mem, WW2_VA_CANVAS_PTR);
-    if (!va_readable(canvas_va, 0x104u)) {
+    if (!va_readable(p, canvas_va, 0x104u)) {
         p->in_gameplay_gui = false;
         p->ime_visible = false;
         return;
@@ -388,7 +396,7 @@ void ww2_hooks_tick(WWProcess* p) {
     // 1. Inspect Canvas child stack: element 0 = root content control, [1..n-1] = dialogs
     int32_t count = (int32_t)mem_rd32(mem, canvas_va + 0x38u);
     uint32_t list_va = mem_rd32(mem, canvas_va + 0x40u);
-    if (count <= 0 || count > 32 || !va_readable(list_va, (uint32_t)count * 4u)) {
+    if (count <= 0 || count > 32 || !va_readable(p, list_va, (uint32_t)count * 4u)) {
         p->in_gameplay_gui = false;
         p->ime_visible = false;
         return;
@@ -428,8 +436,8 @@ void ww2_hooks_tick(WWProcess* p) {
     // 2. Detect focused GuiTextEditCtrl for automatic Android IME
     uint32_t top_va = mem_rd32(mem, list_va + (uint32_t)(count - 1) * 4u);
     uint32_t resp = 0;
-    if (va_readable(top_va, 0xacu)) resp = mem_rd32(mem, top_va + 0xa8u);
-    if (!is_text_edit_ctrl(p, resp) && va_readable(canvas_va, 0xacu)) {
+    if (va_readable(p, top_va, 0xacu)) resp = mem_rd32(mem, top_va + 0xa8u);
+    if (!is_text_edit_ctrl(p, resp) && va_readable(p, canvas_va, 0xacu)) {
         uint32_t cresp = mem_rd32(mem, canvas_va + 0xa8u);
         if (is_text_edit_ctrl(p, cresp)) resp = cresp;
     }
@@ -455,7 +463,7 @@ void ww2_hooks_tick(WWProcess* p) {
     bool in_play = on_play && !has_modal && !p->ime_visible;
     p->in_gameplay_gui = in_play;
     // Detect active 3D building/tool blueprint attached to cursor (PlayGui::attachObject -> 0x0088ba38)
-    uint32_t attached_va = va_readable(WW2_VA_ATTACHED_OBJ, 4u)
+    uint32_t attached_va = va_readable(p, WW2_VA_ATTACHED_OBJ, 4u)
         ? mem_rd32(mem, WW2_VA_ATTACHED_OBJ) : 0u;
     p->placing_building = in_play && (attached_va != 0u);
     p->can_rotate_building = p->placing_building && query_can_rotate_building(p, root_va);

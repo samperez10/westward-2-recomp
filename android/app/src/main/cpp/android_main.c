@@ -25,8 +25,11 @@
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <jni.h>
 #include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -35,6 +38,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #ifndef EGL_SYNC_FENCE_KHR
@@ -318,6 +322,195 @@ typedef struct {
 
 static WW2AndroidApp g_app;
 
+/* ---- Async-Signal-Safe Android Native Crash Catcher (SIGSEGV/SIGBUS/SIGFPE/SIGILL/SIGABRT) ---- */
+static uint8_t g_sig_alt_stack[65536];
+static sigjmp_buf g_crash_jb;
+static volatile sig_atomic_t g_crash_jb_valid = 0;
+static volatile sig_atomic_t g_in_crash_handler = 0;
+static char g_crash_log_path[600];
+static char g_crash_report[1536];
+
+static size_t crash_append_str(char* dst, size_t pos, size_t cap, const char* s) {
+    if (!s) s = "?";
+    while (*s && pos + 1 < cap) dst[pos++] = *s++;
+    dst[pos] = '\0';
+    return pos;
+}
+
+static size_t crash_append_hex(char* dst, size_t pos, size_t cap, uint64_t v, int digits) {
+    static const char kHex[] = "0123456789abcdef";
+    pos = crash_append_str(dst, pos, cap, "0x");
+    for (int i = digits - 1; i >= 0 && pos + 1 < cap; i--) {
+        dst[pos++] = kHex[(v >> (i * 4)) & 0xFu];
+    }
+    dst[pos] = '\0';
+    return pos;
+}
+
+static size_t crash_append_u64(char* dst, size_t pos, size_t cap, uint64_t v) {
+    char tmp[24];
+    int n = 0;
+    if (v == 0) tmp[n++] = '0';
+    else { while (v > 0 && n < 22) { tmp[n++] = (char)('0' + (v % 10)); v /= 10; } }
+    while (n > 0 && pos + 1 < cap) dst[pos++] = tmp[--n];
+    dst[pos] = '\0';
+    return pos;
+}
+
+static const char* crash_sig_name(int sig) {
+    switch (sig) {
+        case SIGSEGV: return "SIGSEGV";
+        case SIGBUS:  return "SIGBUS";
+        case SIGFPE:  return "SIGFPE";
+        case SIGILL:  return "SIGILL";
+        case SIGABRT: return "SIGABRT";
+        default:      return "SIGNAL";
+    }
+}
+
+static void android_crash_signal_handler(int sig, siginfo_t* si, void* uctx) {
+    if (g_in_crash_handler) {
+        signal(sig, SIG_DFL);
+        raise(sig);
+        return;
+    }
+    g_in_crash_handler = 1;
+
+    size_t pos = 0;
+    const size_t cap = sizeof(g_crash_report);
+    g_crash_report[0] = '\0';
+
+    pos = crash_append_str(g_crash_report, pos, cap, "Native ");
+    pos = crash_append_str(g_crash_report, pos, cap, crash_sig_name(sig));
+    pos = crash_append_str(g_crash_report, pos, cap, " (sig=");
+    pos = crash_append_u64(g_crash_report, pos, cap, (uint64_t)(sig > 0 ? sig : 0));
+    pos = crash_append_str(g_crash_report, pos, cap, " code=");
+    pos = crash_append_u64(g_crash_report, pos, cap, (uint64_t)(si && si->si_code > 0 ? si->si_code : 0));
+    pos = crash_append_str(g_crash_report, pos, cap, ")\n");
+
+    uintptr_t addr = si ? (uintptr_t)si->si_addr : 0;
+    uintptr_t base = (uintptr_t)g_app.arena;
+    pos = crash_append_str(g_crash_report, pos, cap, "addr=");
+    pos = crash_append_hex(g_crash_report, pos, cap, (uint64_t)addr, 16);
+    if (base && addr >= base && addr < base + 0x100000000ULL) {
+        pos = crash_append_str(g_crash_report, pos, cap, " guest_va=");
+        pos = crash_append_hex(g_crash_report, pos, cap, (uint64_t)(addr - base), 8);
+    }
+    pos = crash_append_str(g_crash_report, pos, cap, "\n");
+
+#if defined(__aarch64__)
+    if (uctx) {
+        ucontext_t* uc = (ucontext_t*)uctx;
+        pos = crash_append_str(g_crash_report, pos, cap, "pc=");
+        pos = crash_append_hex(g_crash_report, pos, cap, (uint64_t)uc->uc_mcontext.pc, 16);
+        pos = crash_append_str(g_crash_report, pos, cap, " lr=");
+        pos = crash_append_hex(g_crash_report, pos, cap, (uint64_t)uc->uc_mcontext.regs[30], 16);
+        pos = crash_append_str(g_crash_report, pos, cap, "\n");
+    }
+#elif defined(__x86_64__)
+    if (uctx) {
+        ucontext_t* uc = (ucontext_t*)uctx;
+        pos = crash_append_str(g_crash_report, pos, cap, "rip=");
+        pos = crash_append_hex(g_crash_report, pos, cap, (uint64_t)uc->uc_mcontext.gregs[REG_RIP], 16);
+        pos = crash_append_str(g_crash_report, pos, cap, "\n");
+    }
+#endif
+
+    pos = crash_append_str(g_crash_report, pos, cap, "last_fn=");
+    pos = crash_append_hex(g_crash_report, pos, cap, g_ww2_last_va, 8);
+    pos = crash_append_str(g_crash_report, pos, cap, " last=");
+    pos = crash_append_str(g_crash_report, pos, cap, g_ww2_last_dll ? g_ww2_last_dll : "?");
+    pos = crash_append_str(g_crash_report, pos, cap, "!");
+    pos = crash_append_str(g_crash_report, pos, cap, g_ww2_last_sym ? g_ww2_last_sym : "?");
+    pos = crash_append_str(g_crash_report, pos, cap, "\n");
+
+    WWProcess* p = g_app.proc;
+    if (p) {
+        pos = crash_append_str(g_crash_report, pos, cap, "frame=");
+        pos = crash_append_u64(g_crash_report, pos, cap, p->frame_count);
+        pos = crash_append_str(g_crash_report, pos, cap, " gui=");
+        pos = crash_append_str(g_crash_report, pos, cap, p->root_gui_name[0] ? p->root_gui_name : "?");
+        pos = crash_append_str(g_crash_report, pos, cap, "/");
+        pos = crash_append_str(g_crash_report, pos, cap, p->top_gui_name[0] ? p->top_gui_name : "?");
+        pos = crash_append_str(g_crash_report, pos, cap, " screen=");
+        pos = crash_append_u64(g_crash_report, pos, cap, (uint64_t)(p->screen_w > 0 ? p->screen_w : 0));
+        pos = crash_append_str(g_crash_report, pos, cap, "x");
+        pos = crash_append_u64(g_crash_report, pos, cap, (uint64_t)(p->screen_h > 0 ? p->screen_h : 0));
+        pos = crash_append_str(g_crash_report, pos, cap, "\n");
+
+        CpuContext* c = &p->cpu;
+        pos = crash_append_str(g_crash_report, pos, cap, "eax=");
+        pos = crash_append_hex(g_crash_report, pos, cap, c->eax, 8);
+        pos = crash_append_str(g_crash_report, pos, cap, " ecx=");
+        pos = crash_append_hex(g_crash_report, pos, cap, c->ecx, 8);
+        pos = crash_append_str(g_crash_report, pos, cap, " edx=");
+        pos = crash_append_hex(g_crash_report, pos, cap, c->edx, 8);
+        pos = crash_append_str(g_crash_report, pos, cap, " esp=");
+        pos = crash_append_hex(g_crash_report, pos, cap, c->esp, 8);
+        pos = crash_append_str(g_crash_report, pos, cap, "\n");
+
+        if (c->mem && c->esp >= WW_STACK_BASE && c->esp + 16u < WW_STACK_TOP) {
+            pos = crash_append_str(g_crash_report, pos, cap, "stk:");
+            for (uint32_t i = 0; i < 4; i++) {
+                pos = crash_append_str(g_crash_report, pos, cap, " ");
+                pos = crash_append_hex(g_crash_report, pos, cap, mem_rd32(c->mem, c->esp + i * 4u), 8);
+            }
+            pos = crash_append_str(g_crash_report, pos, cap, "\n");
+        }
+    }
+
+    pos = crash_append_str(g_crash_report, pos, cap, "recent:");
+    unsigned end = g_ww2_import_ring_pos;
+    unsigned start = (end > 6u) ? (end - 6u) : 0u;
+    for (unsigned i = start; i < end; i++) {
+        const WWImportRingEntry* e = &g_ww2_import_ring[i & (WW_IMPORT_RING_LEN - 1u)];
+        pos = crash_append_str(g_crash_report, pos, cap, " ");
+        pos = crash_append_str(g_crash_report, pos, cap, e->sym ? e->sym : "?");
+        pos = crash_append_str(g_crash_report, pos, cap, "@");
+        pos = crash_append_hex(g_crash_report, pos, cap, e->caller, 8);
+    }
+    pos = crash_append_str(g_crash_report, pos, cap, "\n");
+
+    // Persist immediately via async-signal-safe raw syscalls so next launch always shows it
+    if (g_crash_log_path[0]) {
+        int fd = open(g_crash_log_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            (void)write(fd, g_crash_report, pos);
+            close(fd);
+        }
+    }
+
+    // If the fault occurred on game_thread_main, safely unwind to show the live copyable AlertDialog!
+    if (g_crash_jb_valid && g_app.game_thread_valid && pthread_equal(pthread_self(), g_app.game_tid)) {
+        g_crash_jb_valid = 0;
+        siglongjmp(g_crash_jb, sig ? sig : 1);
+    }
+
+    // Other thread (e.g. audio): last_crash.txt is already on disk for next launch; re-raise default
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void install_android_crash_handlers(void) {
+    stack_t ss;
+    memset(&ss, 0, sizeof(ss));
+    ss.ss_sp = g_sig_alt_stack;
+    ss.ss_size = sizeof(g_sig_alt_stack);
+    ss.ss_flags = 0;
+    (void)sigaltstack(&ss, NULL);
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = android_crash_signal_handler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS,  &sa, NULL);
+    sigaction(SIGFPE,  &sa, NULL);
+    sigaction(SIGILL,  &sa, NULL);
+    sigaction(SIGABRT, &sa, NULL);
+}
+
 static JNIEnv* attach_jni(bool* did_attach) {
     *did_attach = false;
     if (!g_app.jvm) return NULL;
@@ -562,7 +755,9 @@ void ww2_android_gl_ensure_context(void) {
         setenv("LIBGL_GL", "15", 0);
         setenv("LIBGL_MIPMAP", "1", 0);
         setenv("LIBGL_NPOT", "2", 0);
-        setenv("LIBGL_BATCH", "400", 0);
+        // Disable deferred draw batching (LIBGL_BATCH=0) so Torque's transient combat/particle
+        // client vertex arrays are consumed synchronously before reuse (zero gl4es heap faults!)
+        setenv("LIBGL_BATCH", "0", 0);
         setenv("LIBGL_NOERROR", "1", 0);
         setenv("LIBGL_FASTMATH", "1", 0);
         // Disable dynamic VBO reallocation (prevents 20-50ms Adreno 630 tiling stalls
@@ -570,7 +765,6 @@ void ww2_android_gl_ensure_context(void) {
         setenv("LIBGL_USEVBO", "0", 0);
         setenv("LIBGL_VAO", "0", 0);
         setenv("LIBGL_TEXSTREAM", "0", 0);
-        setenv("LIBGL_NOCLEAN", "1", 0);
         setenv("LIBGL_SILENTSTUB", "1", 0);
         initialize_gl4es();
         g_app.gl4es_ready = true;
@@ -930,8 +1124,33 @@ static void* game_thread_main(void* arg) {
     atomic_store(&p->boot_stage, 2);
     atomic_store(&g_app.proc_alive, true);
 
-    int rc = ww_process_run(p);
-    if (p->last_error[0] == '\0' && !atomic_load(&g_app.stop_requested)) {
+    snprintf(g_crash_log_path, sizeof(g_crash_log_path), "%s/last_crash.txt", g_app.save_dir);
+    g_in_crash_handler = 0;
+    install_android_crash_handlers();
+
+    int rc = 0;
+    int caught_sig = sigsetjmp(g_crash_jb, 1);
+    if (caught_sig == 0) {
+        g_crash_jb_valid = 1;
+        rc = ww_process_run(p);
+        g_crash_jb_valid = 0;
+    } else {
+        g_crash_jb_valid = 0;
+        rc = -caught_sig;
+        snprintf(p->last_error, sizeof(p->last_error), "%s", g_crash_report);
+        on_android_error(NULL, g_crash_report);
+        // Remove crash file once live copyable dialog has been triggered
+        if (g_crash_log_path[0]) unlink(g_crash_log_path);
+    }
+
+    if (p->last_error[0] == '\0' && rc != 0 && !atomic_load(&g_app.stop_requested)) {
+        snprintf(p->last_error, sizeof(p->last_error),
+                 "Westward II exited unexpectedly (rc=%d, frame=%llu, gui=%s/%s, last_fn=0x%08x, last=%s!%s)",
+                 rc, (unsigned long long)p->frame_count, p->root_gui_name, p->top_gui_name,
+                 g_ww2_last_va, g_ww2_last_dll ? g_ww2_last_dll : "?",
+                 g_ww2_last_sym ? g_ww2_last_sym : "?");
+        on_android_error(NULL, p->last_error);
+    } else if (p->last_error[0] == '\0' && !atomic_load(&g_app.stop_requested)) {
         atomic_store(&g_app.game_exited, true);
     }
     atomic_store(&g_app.proc_alive, false);
@@ -1122,7 +1341,7 @@ Java_com_westward2_recomp_MainActivity_nativeSetHwMouse(JNIEnv* env, jobject thi
 JNIEXPORT void JNICALL
 Java_com_westward2_recomp_MainActivity_nativeMouseMove(JNIEnv* env, jobject thiz, jfloat vx, jfloat vy, jboolean touching) {
     (void)env; (void)thiz;
-    if (!g_app.proc) return;
+    if (!atomic_load(&g_app.proc_alive) || !g_app.proc) return;
     int32_t gx, gy;
     if (map_view_to_game(vx, vy, &gx, &gy)) {
         ww_inject_mouse_move(g_app.proc, gx, gy, touching != JNI_FALSE);
@@ -1132,7 +1351,7 @@ Java_com_westward2_recomp_MainActivity_nativeMouseMove(JNIEnv* env, jobject thiz
 JNIEXPORT void JNICALL
 Java_com_westward2_recomp_MainActivity_nativeMouseButton(JNIEnv* env, jobject thiz, jint btn, jboolean down, jfloat vx, jfloat vy, jboolean shift) {
     (void)env; (void)thiz;
-    if (!g_app.proc) return;
+    if (!atomic_load(&g_app.proc_alive) || !g_app.proc) return;
     int32_t gx, gy;
     if (map_view_to_game(vx, vy, &gx, &gy)) {
         ww_inject_mouse_button(g_app.proc, (int)btn, down != JNI_FALSE, gx, gy, shift != JNI_FALSE);
@@ -1142,7 +1361,7 @@ Java_com_westward2_recomp_MainActivity_nativeMouseButton(JNIEnv* env, jobject th
 JNIEXPORT void JNICALL
 Java_com_westward2_recomp_MainActivity_nativeMouseWheel(JNIEnv* env, jobject thiz, jint delta, jfloat vx, jfloat vy) {
     (void)env; (void)thiz;
-    if (!g_app.proc) return;
+    if (!atomic_load(&g_app.proc_alive) || !g_app.proc) return;
     int32_t gx, gy;
     if (map_view_to_game(vx, vy, &gx, &gy)) {
         ww_inject_mouse_wheel(g_app.proc, (int32_t)delta, gx, gy);
@@ -1152,14 +1371,14 @@ Java_com_westward2_recomp_MainActivity_nativeMouseWheel(JNIEnv* env, jobject thi
 JNIEXPORT void JNICALL
 Java_com_westward2_recomp_MainActivity_nativeKey(JNIEnv* env, jobject thiz, jint vk, jboolean down) {
     (void)env; (void)thiz;
-    if (!g_app.proc) return;
+    if (!atomic_load(&g_app.proc_alive) || !g_app.proc) return;
     ww_inject_key(g_app.proc, (uint32_t)vk, down != JNI_FALSE);
 }
 
 JNIEXPORT void JNICALL
 Java_com_westward2_recomp_MainActivity_nativeChar(JNIEnv* env, jobject thiz, jint ch) {
     (void)env; (void)thiz;
-    if (!g_app.proc) return;
+    if (!atomic_load(&g_app.proc_alive) || !g_app.proc) return;
     ww_inject_char(g_app.proc, (uint16_t)ch);
 }
 
@@ -1168,7 +1387,7 @@ Java_com_westward2_recomp_MainActivity_nativeSetCameraPadVec(JNIEnv* env, jobjec
     (void)env; (void)thiz;
     atomic_store(&g_app.cam_pad_dx, (int)dx);
     atomic_store(&g_app.cam_pad_dy, (int)dy);
-    if (g_app.proc) ww_set_camera_pad_vec(g_app.proc, (int16_t)dx, (int16_t)dy);
+    if (atomic_load(&g_app.proc_alive) && g_app.proc) ww_set_camera_pad_vec(g_app.proc, (int16_t)dx, (int16_t)dy);
 }
 
 JNIEXPORT void JNICALL

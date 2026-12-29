@@ -143,7 +143,9 @@ class WwTouchControlsOverlay(
             label = "ROT",
             desc = "Rotate Building (R)",
             onQuickTap = { onRotateTap() }
-        )
+        ).apply {
+            setDimmed(true) // Dimmed until placing a rotatable building (matches native BuildingRotate1..3)
+        }
         btnShift = NativeToggleButton(
             context = context,
             iconKind = IconKind.SHIFT,
@@ -218,7 +220,7 @@ class WwTouchControlsOverlay(
             btnOrder.clearContextualAction()
             btnShift.clearContextualAction()
             btnRotate.setHighlighted(false)
-            btnRotate.setDimmed(false)
+            btnRotate.setDimmed(true)
         }
     }
 

@@ -328,10 +328,13 @@ static int glu_build_2d_mipmaps(GLenum target, GLint internal_fmt, GLsizei w, GL
                                 GLenum fmt, GLenum type, const void* data) {
     if (!data || w <= 0 || h <= 0) return 0;
 #ifdef WW_ANDROID_APP
-    // On Android (gl4es + LIBGL_MIPMAP=1), upload base level once and let the mobile GPU
-    // generate mipmaps in hardware (zero CPU downsampling loops / malloc spikes during panning!).
+    // On Android (gl4es + LIBGL_MIPMAP=1), upload base level once and only invoke hardware
+    // glGenerateMipmap on POT RGB/RGBA textures (GLES2 forbids NPOT mipmap generation!).
     glTexImage2D(target, 0, internal_fmt, w, h, 0, fmt, type, data);
-    glGenerateMipmap(target);
+    bool is_pot = (w > 0 && h > 0 && (w & (w - 1)) == 0 && (h & (h - 1)) == 0);
+    if (is_pot && (fmt == GL_RGB || fmt == GL_RGBA)) {
+        glGenerateMipmap(target);
+    }
     return 0;
 #else
     if (type != GL_UNSIGNED_BYTE) {
@@ -694,8 +697,17 @@ GL_FN(w_glTexCoordPointer)    { glTexCoordPointer(I(0), A(1), Z(2), P(3)); RET(4
 GL_FN(w_glNormalPointer)      { glNormalPointer(A(0), Z(1), P(2)); RET(3); }
 GL_FN(w_glInterleavedArrays)  { glInterleavedArrays(A(0), Z(1), P(2)); RET(3); }
 GL_FN(w_glArrayElement)       { glArrayElement(I(0)); RET(1); }
-GL_FN(w_glDrawArrays)         { glDrawArrays(A(0), I(1), Z(2)); RET(3); }
-GL_FN(w_glDrawElements)       { glDrawElements(A(0), Z(1), A(2), P(3)); RET(4); }
+GL_FN(w_glDrawArrays) {
+    GLsizei cnt = Z(2);
+    if (cnt > 0) glDrawArrays(A(0), I(1), cnt);
+    RET(3);
+}
+GL_FN(w_glDrawElements) {
+    GLsizei cnt = Z(1);
+    const void* idx = P(3);
+    if (cnt > 0 && idx) glDrawElements(A(0), cnt, A(2), idx);
+    RET(4);
+}
 GL_FN(w_glLockArraysEXT)      { glLockArraysEXT(I(0), Z(1)); RET(2); }
 GL_FN(w_glUnlockArraysEXT)    { glUnlockArraysEXT(); RET(0); }
 

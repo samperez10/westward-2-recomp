@@ -212,6 +212,8 @@ typedef struct WWProcess {
     int exit_code;
     jmp_buf exit_jb;
     bool exit_jb_valid;
+    jmp_buf worker_jb;
+    bool worker_jb_valid;
 
     // Subsystem opaque states
     void* gl_state;
@@ -380,6 +382,7 @@ void     ww2_hooks_reset(void);
 void     ww2_hooks_pre_render(WWProcess* p);
 void     ww2_hooks_apply_camera_pad(WWProcess* p);
 void     ww2_hooks_tick(WWProcess* p);
+bool     ww2_hooks_va_readable(const WWProcess* p, uint32_t va, uint32_t sz);
 uint32_t ww_get_ui_state(WWProcess* p);
 
 #ifdef __cplusplus

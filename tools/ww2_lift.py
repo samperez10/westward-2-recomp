@@ -281,7 +281,8 @@ def main() -> int:
           f"(ptr_tables={len(ptr_tables)} cc={len(cc)})", flush=True)
 
     # Verified native HLE wrappers for Westward II's hottest cdecl Torque string helpers
-    # (100% ABI-exact, verified directly against Westward_II.exe disassembly)
+    # (100% ABI-exact, verified directly against Westward_II.exe disassembly;
+    #  memmove in dStrcpy preserves x86 forward byte-copy overlap safety under Bionic FORTIFY!)
     ww2_hle_bodies = {
         0x005FEF70: (  # dStrlen(const char* s)
             "    uint32_t s = mem_rd32(ctx->mem, ctx->esp + 4u);\n"
@@ -291,14 +292,18 @@ def main() -> int:
         0x005FEEE0: (  # dStrcmp(const char* a, const char* b) -> -1 / 0 / +1
             "    uint32_t a = mem_rd32(ctx->mem, ctx->esp + 4u);\n"
             "    uint32_t b = mem_rd32(ctx->mem, ctx->esp + 8u);\n"
+            "    if (!a || !b) { ctx->eax = (a == b) ? 0u : (a ? 1u : 0xFFFFFFFFu); (void)pop32(ctx); return; }\n"
             "    int r = strcmp((const char*)(ctx->mem + a), (const char*)(ctx->mem + b));\n"
             "    ctx->eax = (r < 0) ? 0xFFFFFFFFu : ((r > 0) ? 1u : 0u);\n"
             "    (void)pop32(ctx); return;"
         ),
-        0x005FEF40: (  # dStrcpy(char* dst, const char* src) -> dst
+        0x005FEF40: (  # dStrcpy(char* dst, const char* src) -> dst (overlap-safe!)
             "    uint32_t d = mem_rd32(ctx->mem, ctx->esp + 4u);\n"
             "    uint32_t s = mem_rd32(ctx->mem, ctx->esp + 8u);\n"
-            "    strcpy((char*)(ctx->mem + d), (const char*)(ctx->mem + s));\n"
+            "    if (d && s && d != s) {\n"
+            "        size_t n = strlen((const char*)(ctx->mem + s)) + 1u;\n"
+            "        memmove(ctx->mem + d, ctx->mem + s, n);\n"
+            "    }\n"
             "    ctx->eax = d;\n"
             "    (void)pop32(ctx); return;"
         ),

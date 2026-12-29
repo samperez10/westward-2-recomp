@@ -243,9 +243,7 @@ bool ww_dispatch_external(WWProcess* p, uint32_t va) {
     return false;
 }
 
-// ---------------- Message Queue & Input Injection ----------------
-void ww_post_msg(WWProcess* p, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
-    pthread_mutex_lock(&g_msg_lock);
+static void ww_post_msg_locked(WWProcess* p, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
     if (p->msg_count < WW_MSG_QUEUE_CAP) {
         WWWinMsg* m = &p->msg_q[p->msg_tail];
         m->hwnd = hwnd ? hwnd : p->main_hwnd;
@@ -258,6 +256,12 @@ void ww_post_msg(WWProcess* p, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_
         p->msg_tail = (p->msg_tail + 1u) % WW_MSG_QUEUE_CAP;
         p->msg_count++;
     }
+}
+
+// ---------------- Message Queue & Input Injection ----------------
+void ww_post_msg(WWProcess* p, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
+    pthread_mutex_lock(&g_msg_lock);
+    ww_post_msg_locked(p, hwnd, msg, wp, lp);
     pthread_mutex_unlock(&g_msg_lock);
 }
 
@@ -315,6 +319,7 @@ static inline uint32_t pack_lparam_xy(int32_t x, int32_t y) {
 }
 
 void ww_inject_mouse_move(WWProcess* p, int32_t gx, int32_t gy, bool touching) {
+    pthread_mutex_lock(&g_msg_lock);
     int32_t sw = p->screen_w > 0 ? p->screen_w : WW_SCREEN_W;
     int32_t sh = p->screen_h > 0 ? p->screen_h : WW_SCREEN_H;
     // On pure touch release during active gameplay, silently park the idle pointer at screen
@@ -332,10 +337,12 @@ void ww_inject_mouse_move(WWProcess* p, int32_t gx, int32_t gy, bool touching) {
     p->mouse_x = gx;
     p->mouse_y = gy;
     p->touch_down = touching;
-    ww_post_msg(p, p->main_hwnd, 0x0200u, p->mouse_buttons, pack_lparam_xy(gx, gy));
+    ww_post_msg_locked(p, p->main_hwnd, 0x0200u, p->mouse_buttons, pack_lparam_xy(gx, gy));
+    pthread_mutex_unlock(&g_msg_lock);
 }
 
 void ww_inject_mouse_button(WWProcess* p, int btn, bool down, int32_t gx, int32_t gy, bool shift) {
+    pthread_mutex_lock(&g_msg_lock);
     int32_t sw = p->screen_w > 0 ? p->screen_w : WW_SCREEN_W;
     int32_t sh = p->screen_h > 0 ? p->screen_h : WW_SCREEN_H;
     if (gx < 0) gx = 0;
@@ -357,12 +364,15 @@ void ww_inject_mouse_button(WWProcess* p, int btn, bool down, int32_t gx, int32_
         p->key_state[0x02] = down ? 0x80u : 0u;
         msg = down ? 0x0204u : 0x0205u;
     }
-    if (msg) ww_post_msg(p, p->main_hwnd, msg, p->mouse_buttons, pack_lparam_xy(gx, gy));
+    if (msg) ww_post_msg_locked(p, p->main_hwnd, msg, p->mouse_buttons, pack_lparam_xy(gx, gy));
+    pthread_mutex_unlock(&g_msg_lock);
 }
 
 void ww_inject_mouse_wheel(WWProcess* p, int32_t delta, int32_t gx, int32_t gy) {
+    pthread_mutex_lock(&g_msg_lock);
     uint32_t wp = ((uint32_t)(uint16_t)(int16_t)delta << 16) | (p->mouse_buttons & 0xFFFFu);
-    ww_post_msg(p, p->main_hwnd, 0x020Au, wp, pack_lparam_xy(gx, gy));
+    ww_post_msg_locked(p, p->main_hwnd, 0x020Au, wp, pack_lparam_xy(gx, gy));
+    pthread_mutex_unlock(&g_msg_lock);
 }
 
 static uint32_t vk_to_scancode(uint32_t vk) {
@@ -406,6 +416,7 @@ static uint32_t vk_to_scancode(uint32_t vk) {
 }
 
 void ww_inject_key(WWProcess* p, uint32_t vk, bool down) {
+    pthread_mutex_lock(&g_msg_lock);
     if (vk < 256u) p->key_state[vk] = down ? 0x80u : 0u;
     if (vk == 0x10u) { p->shift_down = down; if (down) p->mouse_buttons |= 4u; else p->mouse_buttons &= ~4u; }
     if (vk == 0x11u) { p->ctrl_down = down;  if (down) p->mouse_buttons |= 8u; else p->mouse_buttons &= ~8u; }
@@ -413,7 +424,8 @@ void ww_inject_key(WWProcess* p, uint32_t vk, bool down) {
     uint32_t sc = vk_to_scancode(vk);
     uint32_t lp = 1u | ((sc & 0xFFu) << 16) | ((sc & 0x100u) ? (1u << 24) : 0u);
     if (!down) lp |= 0xC0000000u;
-    ww_post_msg(p, p->main_hwnd, down ? 0x0100u : 0x0101u, vk, lp);
+    ww_post_msg_locked(p, p->main_hwnd, down ? 0x0100u : 0x0101u, vk, lp);
+    pthread_mutex_unlock(&g_msg_lock);
 }
 
 void ww_inject_char(WWProcess* p, uint16_t ch) {
@@ -1131,9 +1143,17 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             if (start_va) {
                 uint32_t seax = c->eax, secx = c->ecx, sedx = c->edx;
                 uint32_t sebx = c->ebx, sesi = c->esi, sedi = c->edi, sebp = c->ebp, sesp = c->esp;
-                push32(c, param);
-                push32(c, 0x7EFFFF04u);
-                recomp_dispatch(c, start_va);
+                bool prev_worker_valid = p->worker_jb_valid;
+                jmp_buf prev_worker_jb;
+                if (prev_worker_valid) memcpy(&prev_worker_jb, &p->worker_jb, sizeof(jmp_buf));
+                p->worker_jb_valid = true;
+                if (setjmp(p->worker_jb) == 0) {
+                    push32(c, param);
+                    push32(c, 0x7EFFFF04u);
+                    recomp_dispatch(c, start_va);
+                }
+                p->worker_jb_valid = prev_worker_valid;
+                if (prev_worker_valid) memcpy(&p->worker_jb, &prev_worker_jb, sizeof(jmp_buf));
                 c->eax = seax; c->ecx = secx; c->edx = sedx;
                 c->ebx = sebx; c->esi = sesi; c->edi = sedi; c->ebp = sebp; c->esp = sesp;
             }
@@ -1142,15 +1162,36 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
         if (!strcmp(sym, "ResumeThread")) { ret_stdcall(c, 1, 1u); return true; }
         // Gate 1: All noreturn APIs unwind cleanly via longjmp — NEVER return into int3!
         if (!strcmp(sym, "ExitThread")) {
+            if (p->worker_jb_valid) {
+                longjmp(p->worker_jb, 1);
+            }
             ww2_exit_unwind(p, (int)arg_u32(c, 0));
             return true;
         }
         if (!strcmp(sym, "ExitProcess") || !strcmp(sym, "FatalExit")) {
-            ww2_exit_unwind(p, (int)arg_u32(c, 0));
+            int code = (int)arg_u32(c, 0);
+            if ((code != 0 || !strcmp(sym, "FatalExit")) && p->last_error[0] == '\0') {
+                uint32_t ret0 = (c->esp >= WW_STACK_BASE && c->esp < WW_STACK_TOP) ? mem_rd32(c->mem, c->esp) : 0u;
+                snprintf(p->last_error, sizeof(p->last_error),
+                         "Abnormal %s(code=0x%x) at ret=0x%08x last_fn=0x%08x frame=%llu gui=%s/%s",
+                         sym, (unsigned)code, ret0, g_ww2_last_va,
+                         (unsigned long long)p->frame_count, p->root_gui_name, p->top_gui_name);
+                if (p->on_error) p->on_error(p->cb_user, p->last_error);
+            }
+            ww2_exit_unwind(p, code);
             return true;
         }
         if (!strcmp(sym, "TerminateProcess")) {
-            ww2_exit_unwind(p, (int)arg_u32(c, 1));
+            int code = (int)arg_u32(c, 1);
+            if (p->last_error[0] == '\0') {
+                uint32_t ret0 = (c->esp >= WW_STACK_BASE && c->esp < WW_STACK_TOP) ? mem_rd32(c->mem, c->esp) : 0u;
+                snprintf(p->last_error, sizeof(p->last_error),
+                         "Guest TerminateProcess(code=0x%x) at ret=0x%08x last_fn=0x%08x frame=%llu gui=%s/%s",
+                         (unsigned)code, ret0, g_ww2_last_va,
+                         (unsigned long long)p->frame_count, p->root_gui_name, p->top_gui_name);
+                if (p->on_error) p->on_error(p->cb_user, p->last_error);
+            }
+            ww2_exit_unwind(p, code);
             return true;
         }
         if (!strcmp(sym, "GetExitCodeProcess")) {
@@ -1568,6 +1609,7 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
         if (!strcmp(sym, "GetCursorPos")) {
             uint32_t pt_va = arg_u32(c, 0);
             if (pt_va) {
+                pthread_mutex_lock(&g_msg_lock);
                 int32_t sw = p->screen_w > 0 ? p->screen_w : WW_SCREEN_W;
                 int32_t sh = p->screen_h > 0 ? p->screen_h : WW_SCREEN_H;
                 int32_t x = p->mouse_x, y = p->mouse_y;
@@ -1577,6 +1619,7 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
                     if (y < 24) y = 24;
                     if (y > sh - 25) y = sh - 25;
                 }
+                pthread_mutex_unlock(&g_msg_lock);
                 mem_wr32(c->mem, pt_va + 0u, (uint32_t)x);
                 mem_wr32(c->mem, pt_va + 4u, (uint32_t)y);
             }
@@ -1654,13 +1697,19 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
         if (!strcmp(sym, "SetClassLongA") || !strcmp(sym, "SetClassLongW")) { ret_stdcall(c, 3, 0u); return true; }
         if (!strcmp(sym, "GetKeyState") || !strcmp(sym, "GetAsyncKeyState")) {
             uint32_t vk = arg_u32(c, 0) & 0xFFu;
+            pthread_mutex_lock(&g_msg_lock);
             uint16_t st = (p->key_state[vk] & 0x80u) ? 0x8000u : 0u;
+            pthread_mutex_unlock(&g_msg_lock);
             ret_stdcall(c, 1, (uint32_t)st);
             return true;
         }
         if (!strcmp(sym, "GetKeyboardState")) {
             uint32_t dst = arg_u32(c, 0);
-            if (dst) memcpy(c->mem + dst, p->key_state, 256);
+            if (dst) {
+                pthread_mutex_lock(&g_msg_lock);
+                memcpy(c->mem + dst, p->key_state, 256);
+                pthread_mutex_unlock(&g_msg_lock);
+            }
             ret_stdcall(c, 1, 1u);
             return true;
         }

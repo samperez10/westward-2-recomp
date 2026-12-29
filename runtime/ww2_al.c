@@ -79,9 +79,10 @@
 #define AL_DOPPLER_VELOCITY         0xC001
 #define AL_DISTANCE_MODEL           0xD000
 
-#define WW2_AL_MAX_BUFFERS 1024
+#define WW2_AL_MAX_BUFFERS 2048
 #define WW2_AL_MAX_SOURCES 128
 #define WW2_AL_MAX_QUEUE   32
+#define WW2_AL_MIX_FRAMES  4096
 
 typedef struct {
     bool used;
@@ -135,6 +136,7 @@ typedef struct {
     uint32_t str_va[5];
     atomic_bool muted;
     atomic_bool paused;
+    float mix_buf[WW2_AL_MIX_FRAMES * 2]; // Heap-resident mixer buffer (avoids 32 KB AAudio stack frame!)
 } WW2AlState;
 
 static inline WW2AlState* al_st(WWProcess* p) {
@@ -153,11 +155,11 @@ static void al_mixer_cb(ma_device* dev, void* output, const void* input, ma_uint
     memset(out, 0, (size_t)frame_count * 2u * sizeof(int16_t));
     if (!a || atomic_load(&a->muted) || atomic_load(&a->paused) || !a->context_active) return;
 
-    if (frame_count > 4096) frame_count = 4096;
-    float mix[4096 * 2];
-    memset(mix, 0, (size_t)frame_count * 2u * sizeof(float));
+    if (frame_count > WW2_AL_MIX_FRAMES) frame_count = WW2_AL_MIX_FRAMES;
 
     pthread_mutex_lock(&a->lock);
+    float* mix = a->mix_buf;
+    memset(mix, 0, (size_t)frame_count * 2u * sizeof(float));
     float master = a->listener_gain;
     if (master < 0.0f) master = 0.0f;
     if (master > 2.0f) master = 2.0f;
@@ -199,7 +201,7 @@ static void al_mixer_cb(ma_device* dev, void* output, const void* input, ma_uint
         if (vol > s->max_gain) vol = s->max_gain;
         float gL = vol * (pan > 0.0f ? (1.0f - pan) : 1.0f);
         float gR = vol * (pan < 0.0f ? (1.0f + pan) : 1.0f);
-        float pitch = s->pitch > 0.05f ? s->pitch : 1.0f;
+        float pitch = (isfinite(s->pitch) && s->pitch >= 0.05f && s->pitch <= 8.0f) ? s->pitch : 1.0f;
 
         for (ma_uint32 f = 0; f < frame_count; f++) {
             uint32_t bid = 0;
@@ -229,6 +231,7 @@ static void al_mixer_cb(ma_device* dev, void* output, const void* input, ma_uint
                 break;
             }
             WW2AlBuffer* buf = &a->buffers[bid];
+            if (!isfinite(s->play_pos) || s->play_pos < 0.0) s->play_pos = 0.0;
             uint32_t idx = (uint32_t)s->play_pos;
             if (idx >= buf->frames) {
                 if (s->queue_count > 0) {
@@ -254,14 +257,13 @@ static void al_mixer_cb(ma_device* dev, void* output, const void* input, ma_uint
             s->play_pos += ((double)buf->sample_rate * (double)pitch) / 44100.0;
         }
     }
-    pthread_mutex_unlock(&a->lock);
-
     for (ma_uint32 i = 0; i < frame_count * 2u; i++) {
         float v = mix[i];
         if (v >  1.0f) v =  1.0f;
         if (v < -1.0f) v = -1.0f;
         out[i] = (int16_t)(v * 32767.0f);
     }
+    pthread_mutex_unlock(&a->lock);
 }
 
 static void al_open_device_locked(WW2AlState* a) {
@@ -402,6 +404,7 @@ AL_FN(w_alGenBuffers) {
     int32_t n = I(0);
     uint32_t out_va = U(1);
     if (a && out_va && n > 0) {
+        for (int i = 0; i < n; i++) mem_wr32(C->mem, out_va + (uint32_t)i * 4u, 0u);
         pthread_mutex_lock(&a->lock);
         int made = 0;
         for (int i = 1; i < WW2_AL_MAX_BUFFERS && made < n; i++) {
@@ -495,6 +498,7 @@ AL_FN(w_alGenSources) {
     int32_t n = I(0);
     uint32_t out_va = U(1);
     if (a && out_va && n > 0) {
+        for (int i = 0; i < n; i++) mem_wr32(C->mem, out_va + (uint32_t)i * 4u, 0u);
         pthread_mutex_lock(&a->lock);
         int made = 0;
         for (int i = 1; i < WW2_AL_MAX_SOURCES && made < n; i++) {
@@ -637,16 +641,20 @@ AL_FN(w_alGetSourcei) {
 AL_FN(w_alGetSourcef) {
     WW2AlState* a = al_st(p);
     uint32_t id = U(0), param = U(1), out_va = U(2);
-    if (a && out_va && id > 0 && id < WW2_AL_MAX_SOURCES && a->sources[id].used) {
+    if (a && out_va && id > 0 && id < WW2_AL_MAX_SOURCES) {
+        pthread_mutex_lock(&a->lock);
         float v = 0.0f;
-        WW2AlSource* s = &a->sources[id];
-        if (param == AL_GAIN) v = s->gain;
-        else if (param == AL_MIN_GAIN) v = s->min_gain;
-        else if (param == AL_MAX_GAIN) v = s->max_gain;
-        else if (param == AL_PITCH) v = s->pitch;
-        else if (param == AL_REFERENCE_DISTANCE) v = s->ref_dist;
-        else if (param == AL_ROLLOFF_FACTOR) v = s->rolloff;
-        else if (param == AL_MAX_DISTANCE) v = s->max_dist;
+        if (a->sources[id].used) {
+            WW2AlSource* s = &a->sources[id];
+            if (param == AL_GAIN) v = s->gain;
+            else if (param == AL_MIN_GAIN) v = s->min_gain;
+            else if (param == AL_MAX_GAIN) v = s->max_gain;
+            else if (param == AL_PITCH) v = s->pitch;
+            else if (param == AL_REFERENCE_DISTANCE) v = s->ref_dist;
+            else if (param == AL_ROLLOFF_FACTOR) v = s->rolloff;
+            else if (param == AL_MAX_DISTANCE) v = s->max_dist;
+        }
+        pthread_mutex_unlock(&a->lock);
         mem_wr_f32(C->mem, out_va, v);
     }
     RETC(0u);
@@ -654,10 +662,15 @@ AL_FN(w_alGetSourcef) {
 AL_FN(w_alGetSourcefv) {
     WW2AlState* a = al_st(p);
     uint32_t id = U(0), param = U(1), out_va = U(2);
-    if (a && out_va && id > 0 && id < WW2_AL_MAX_SOURCES && a->sources[id].used && param == AL_POSITION) {
-        mem_wr_f32(C->mem, out_va + 0u, a->sources[id].pos[0]);
-        mem_wr_f32(C->mem, out_va + 4u, a->sources[id].pos[1]);
-        mem_wr_f32(C->mem, out_va + 8u, a->sources[id].pos[2]);
+    if (a && out_va && id > 0 && id < WW2_AL_MAX_SOURCES && param == AL_POSITION) {
+        pthread_mutex_lock(&a->lock);
+        float px = a->sources[id].used ? a->sources[id].pos[0] : 0.0f;
+        float py = a->sources[id].used ? a->sources[id].pos[1] : 0.0f;
+        float pz = a->sources[id].used ? a->sources[id].pos[2] : 0.0f;
+        pthread_mutex_unlock(&a->lock);
+        mem_wr_f32(C->mem, out_va + 0u, px);
+        mem_wr_f32(C->mem, out_va + 4u, py);
+        mem_wr_f32(C->mem, out_va + 8u, pz);
     }
     RETC(0u);
 }
@@ -761,7 +774,11 @@ AL_FN(w_alSourceUnqueueBuffers) {
 /* Listener */
 AL_FN(w_alListenerf) {
     WW2AlState* a = al_st(p);
-    if (a && U(0) == AL_GAIN) a->listener_gain = F(1);
+    if (a && U(0) == AL_GAIN) {
+        pthread_mutex_lock(&a->lock);
+        a->listener_gain = F(1);
+        pthread_mutex_unlock(&a->lock);
+    }
     RETC(0u);
 }
 AL_FN(w_alListeneri) { RETC(0u); }

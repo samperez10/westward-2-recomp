@@ -130,18 +130,84 @@ static void test_win32_and_unicows_abi(WWProcess* p) {
     uint32_t w3 = call_stdcall_thunk(p, "KERNEL32.DLL", "WaitForSingleObject", wait_args, 2, &delta);
     CHECK(w1 == 0u && w2 == 0u && w3 == 0x00000102u /* WAIT_TIMEOUT */, "Semaphore count 2->1->0->TIMEOUT");
 
-    // 4. Noreturn API unwind via ExitProcess -> longjmp
+    // 4. Noreturn API unwind via ExitProcess(0) -> clean longjmp (no error callback)
     p->exit_jb_valid = true;
     p->exited = false;
     p->exit_code = -1;
+    p->last_error[0] = '\0';
     if (setjmp(p->exit_jb) == 0) {
-        uint32_t ep_args[1] = { 42u };
+        uint32_t ep_args[1] = { 0u };
         call_stdcall_thunk(p, "KERNEL32.DLL", "ExitProcess", ep_args, 1, &delta);
         CHECK(false, "ExitProcess must never return");
     }
     p->exit_jb_valid = false;
-    CHECK(p->exited && p->exit_code == 42, "ExitProcess unwound cleanly via longjmp with rc=42");
+    CHECK(p->exited && p->exit_code == 0 && p->last_error[0] == '\0', "ExitProcess(0) clean silent exit");
     p->exited = false;
+
+    // 5. Abnormal non-zero ExitProcess / TerminateProcess MUST populate last_error (never silent!)
+    p->exit_jb_valid = true;
+    p->exited = false;
+    p->last_error[0] = '\0';
+    if (setjmp(p->exit_jb) == 0) {
+        uint32_t tp_args[2] = { 0xFFFFFFFFu, 0xC0000409u };
+        call_stdcall_thunk(p, "KERNEL32.DLL", "TerminateProcess", tp_args, 2, &delta);
+        CHECK(false, "TerminateProcess must never return");
+    }
+    p->exit_jb_valid = false;
+    CHECK(p->exited && p->last_error[0] != '\0', "TerminateProcess populates last_error for copyable crash dialog");
+    p->exited = false;
+    p->last_error[0] = '\0';
+
+    // 6. Worker ExitThread unwinds worker_jb ONLY, never exiting main game
+    p->worker_jb_valid = true;
+    p->exited = false;
+    bool worker_returned = false;
+    if (setjmp(p->worker_jb) == 0) {
+        uint32_t et_args[1] = { 0u };
+        call_stdcall_thunk(p, "KERNEL32.DLL", "ExitThread", et_args, 1, &delta);
+        CHECK(false, "ExitThread must unwind worker_jb");
+    } else {
+        worker_returned = true;
+    }
+    p->worker_jb_valid = false;
+    CHECK(worker_returned && !p->exited, "ExitThread inside worker unwinds worker only (main game stays alive)");
+}
+
+static void test_runtime_crash_guards(WWProcess* p) {
+    // 1. Bounded op_repne_scasb with ecx = 0xFFFFFFFF (strlen idiom)
+    uint32_t str_va = ww_heap_alloc(p, 32, true);
+    memcpy(p->cpu.mem + str_va, "Westward2", 10);
+    p->cpu.eax = 0u;
+    p->cpu.edi = str_va;
+    p->cpu.ecx = 0xFFFFFFFFu;
+    p->cpu.eflags = 0u;
+    op_repne_scasb(&p->cpu);
+    CHECK(p->cpu.edi == str_va + 10u && p->cpu.ecx == 0xFFFFFFFFu - 10u && cc_zf(&p->cpu),
+          "Bounded op_repne_scasb finds NUL with ecx=0xFFFFFFFF");
+
+    // 2. alu_div32(0) triggers clean recomp_unimplemented trap instead of SIGFPE/UB
+    p->exit_jb_valid = true;
+    p->exited = false;
+    p->last_error[0] = '\0';
+    p->cpu.eax = 100u;
+    p->cpu.edx = 0u;
+    if (setjmp(p->exit_jb) == 0) {
+        alu_div32(&p->cpu, 0u);
+        CHECK(false, "alu_div32(0) must trap cleanly");
+    }
+    p->exit_jb_valid = false;
+    CHECK(p->exited && strstr(p->last_error, "divide by zero") != NULL,
+          "alu_div32(0) traps cleanly with copyable error");
+    p->exited = false;
+    p->last_error[0] = '\0';
+
+    // 3. Exact PE section & heap_next bounds in ww2_hooks_va_readable()
+    CHECK(!ww2_hooks_va_readable(p, 0x00400000u, 4u), "Unmapped PE header 0x400000 rejected");
+    CHECK(ww2_hooks_va_readable(p, 0x00401000u, 4u),  ".text start 0x401000 accepted");
+    CHECK(!ww2_hooks_va_readable(p, 0x009C7800u, 4u), "Unmapped PE gap 0x9C7800 rejected");
+    CHECK(ww2_hooks_va_readable(p, 0x009C8000u, 4u),  ".rsrc start 0x9C8000 accepted");
+    CHECK(ww2_hooks_va_readable(p, str_va, 16u),      "Allocated heap ptr accepted");
+    CHECK(!ww2_hooks_va_readable(p, p->heap_next + 0x1000u, 4u), "Unallocated VA above heap_next rejected");
 }
 
 static void test_gl_and_al_abi(WWProcess* p) {
@@ -367,6 +433,7 @@ int main(void) {
 
     test_heap(p);
     test_win32_and_unicows_abi(p);
+    test_runtime_crash_guards(p);
     test_gl_and_al_abi(p);
     test_hooks_gate(p);
 
