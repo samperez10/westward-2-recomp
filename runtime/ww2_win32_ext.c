@@ -104,29 +104,53 @@ bool ww2_win32_ext_call(WWProcess* p, const char* sym) {
         uint32_t ks_va = arg_u32(c, 2);
         uint32_t out_va = arg_u32(c, 3);
         int32_t cap = is_uni ? (int32_t)arg_u32(c, 4) : 1;
-        bool shifted = p->shift_down;
-        if (ks_va) {
-            if ((mem_rd8(c->mem, ks_va + 0x10u) & 0x80u) ||
-                (mem_rd8(c->mem, ks_va + 0xA0u) & 0x80u) ||
-                (mem_rd8(c->mem, ks_va + 0xA1u) & 0x80u)) {
-                shifted = true;
-            }
+        bool shifted = false, ctrl = false, alt = false;
+        if (ks_va && ww2_hooks_va_readable(p, ks_va, 256u)) {
+            shifted = ((mem_rd8(c->mem, ks_va + 0x10u) |
+                        mem_rd8(c->mem, ks_va + 0xA0u) |
+                        mem_rd8(c->mem, ks_va + 0xA1u)) & 0x80u) != 0u;
+            ctrl    = ((mem_rd8(c->mem, ks_va + 0x11u) |
+                        mem_rd8(c->mem, ks_va + 0xA2u) |
+                        mem_rd8(c->mem, ks_va + 0xA3u)) & 0x80u) != 0u;
+            alt     = ((mem_rd8(c->mem, ks_va + 0x12u) |
+                        mem_rd8(c->mem, ks_va + 0xA4u) |
+                        mem_rd8(c->mem, ks_va + 0xA5u)) & 0x80u) != 0u;
+        } else {
+            shifted = p->shift_down;
+            ctrl    = p->ctrl_down;
+            alt     = p->alt_down;
         }
         uint16_t ch = 0;
-        if (vk >= 'A' && vk <= 'Z') {
-            ch = shifted ? (uint16_t)vk : (uint16_t)(vk + ('a' - 'A'));
-        } else if ((vk >= '0' && vk <= '9') || vk == ' ') {
-            ch = (uint16_t)vk;
-        } else if (vk == 0xBDu) {
-            ch = shifted ? '_' : '-';
-        } else if (vk == 0xBEu) {
-            ch = '.';
+        if (!ctrl && !alt) {
+            static const char kDigitShift[10] = { ')', '!', '@', '#', '$', '%', '^', '&', '*', '(' };
+            if (vk >= 'A' && vk <= 'Z') {
+                ch = shifted ? (uint16_t)vk : (uint16_t)(vk + ('a' - 'A'));
+            } else if (vk >= '0' && vk <= '9') {
+                ch = shifted ? (uint16_t)kDigitShift[vk - '0'] : (uint16_t)vk;
+            } else {
+                switch (vk) {
+                    case 0x20u: ch = ' '; break;
+                    case 0xBAu: ch = shifted ? ':' : ';'; break;
+                    case 0xBBu: ch = shifted ? '+' : '='; break;
+                    case 0xBCu: ch = shifted ? '<' : ','; break;
+                    case 0xBDu: ch = shifted ? '_' : '-'; break;
+                    case 0xBEu: ch = shifted ? '>' : '.'; break;
+                    case 0xBFu: ch = shifted ? '?' : '/'; break;
+                    case 0xC0u: ch = shifted ? '~' : '`'; break;
+                    case 0xDBu: ch = shifted ? '{' : '['; break;
+                    case 0xDCu: ch = shifted ? '|' : '\\'; break;
+                    case 0xDDu: ch = shifted ? '}' : ']'; break;
+                    case 0xDEu: ch = shifted ? '"' : '\''; break;
+                    case 0xE2u: ch = shifted ? '>' : '<'; break;
+                    default: break;
+                }
+            }
         }
         uint32_t ret = 0;
-        if (ch && out_va && cap >= 1) {
+        if (ch && out_va && cap >= 1 && ww2_hooks_va_readable(p, out_va, 2u)) {
             mem_wr16(c->mem, out_va, ch);
             ret = 1u;
-        } else if (out_va && !is_uni) {
+        } else if (out_va && !is_uni && ww2_hooks_va_readable(p, out_va, 2u)) {
             mem_wr16(c->mem, out_va, 0u);
         }
         ret_stdcall(c, is_uni ? 6u : 5u, ret);
@@ -269,10 +293,64 @@ bool ww2_win32_ext_call(WWProcess* p, const char* sym) {
     if (!strcmp(sym, "SetWindowTextA") || !strcmp(sym, "SetWindowTextW")) { ret_stdcall(c, 2, 1u); return true; }
     if (!strcmp(sym, "SystemParametersInfoA") || !strcmp(sym, "SystemParametersInfoW")) { ret_stdcall(c, 4, 1u); return true; }
     if (!strcmp(sym, "MapVirtualKeyA") || !strcmp(sym, "MapVirtualKeyW")) {
+        /* Standard US-QWERTY AT Set-1 scancode <-> Win32 VK table so Torque's
+         * WinInput::buildCharMap (sub_5f8fd0) properly populates gAsciiTable
+         * (0x00950f50) and binds 'r', 'b', 'w/a/s/d', digits, and symbols! */
+        static const uint8_t kVscToVk[0x59] = {
+            /* 0x00 */ 0x00, 0x1B, '1',  '2',  '3',  '4',  '5',  '6',
+            /* 0x08 */ '7',  '8',  '9',  '0',  0xBD, 0xBB, 0x08, 0x09,
+            /* 0x10 */ 'Q',  'W',  'E',  'R',  'T',  'Y',  'U',  'I',
+            /* 0x18 */ 'O',  'P',  0xDB, 0xDD, 0x0D, 0x11, 'A',  'S',
+            /* 0x20 */ 'D',  'F',  'G',  'H',  'J',  'K',  'L',  0xBA,
+            /* 0x28 */ 0xDE, 0xC0, 0x10, 0xDC, 'Z',  'X',  'C',  'V',
+            /* 0x30 */ 'B',  'N',  'M',  0xBC, 0xBE, 0xBF, 0x10, 0x6A,
+            /* 0x38 */ 0x12, 0x20, 0x14, 0x70, 0x71, 0x72, 0x73, 0x74,
+            /* 0x40 */ 0x75, 0x76, 0x77, 0x78, 0x79, 0x90, 0x91, 0x67,
+            /* 0x48 */ 0x68, 0x69, 0x6D, 0x64, 0x65, 0x66, 0x6B, 0x61,
+            /* 0x50 */ 0x62, 0x63, 0x60, 0x6E, 0x00, 0x00, 0xE2, 0x7A,
+            /* 0x58 */ 0x7B
+        };
         uint32_t code = arg_u32(c, 0), type = arg_u32(c, 1);
         uint32_t out = 0;
-        if (type == 2u && code >= 0x20u && code <= 0x7Eu) out = code; // MAPVK_VK_TO_CHAR
-        else out = code;
+        if (type == 0u) { // MAPVK_VK_TO_VSC
+            uint32_t vk = code;
+            if (vk == 0xA0u) out = 0x2Au;      // VK_LSHIFT
+            else if (vk == 0xA1u) out = 0x36u; // VK_RSHIFT
+            else if (vk == 0xA2u || vk == 0xA3u) out = 0x1Du;
+            else if (vk == 0xA4u || vk == 0xA5u) out = 0x38u;
+            else {
+                for (uint32_t sc = 1u; sc < (uint32_t)sizeof(kVscToVk); sc++) {
+                    if (kVscToVk[sc] == vk) { out = sc; break; }
+                }
+            }
+        } else if (type == 1u || type == 3u) { // MAPVK_VSC_TO_VK / MAPVK_VSC_TO_VK_EX
+            uint32_t sc = code & 0xFFu;
+            if (type == 3u && sc == 0x2Au) out = 0xA0u;
+            else if (type == 3u && sc == 0x36u) out = 0xA1u;
+            else if (type == 3u && sc == 0x1Du) out = 0xA2u;
+            else if (type == 3u && sc == 0x38u) out = 0xA4u;
+            else if (sc < (uint32_t)sizeof(kVscToVk)) out = kVscToVk[sc];
+        } else if (type == 2u) { // MAPVK_VK_TO_CHAR
+            if ((code >= 'A' && code <= 'Z') || (code >= '0' && code <= '9') || code == ' ') {
+                out = code;
+            } else {
+                switch (code) {
+                    case 0xBAu: out = ';'; break;
+                    case 0xBBu: out = '='; break;
+                    case 0xBCu: out = ','; break;
+                    case 0xBDu: out = '-'; break;
+                    case 0xBEu: out = '.'; break;
+                    case 0xBFu: out = '/'; break;
+                    case 0xC0u: out = '`'; break;
+                    case 0xDBu: out = '['; break;
+                    case 0xDCu: out = '\\'; break;
+                    case 0xDDu: out = ']'; break;
+                    case 0xDEu: out = '\''; break;
+                    case 0xE2u: out = '\\'; break;
+                    default: break;
+                }
+            }
+        }
         ret_stdcall(c, 2, out);
         return true;
     }

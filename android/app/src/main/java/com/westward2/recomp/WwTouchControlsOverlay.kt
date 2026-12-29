@@ -11,6 +11,7 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.animation.DecelerateInterpolator
@@ -33,6 +34,8 @@ internal object WwUiTokens {
     val inkSubtle       = Color.parseColor("#A83B1C08") // Etched dark ink for dial crosshairs
     val inkActiveArrow  = Color.parseColor("#FFFFF1B8") // Warm sunlit parchment arrow when active
     val inkArmedPip     = Color.parseColor("#FF9E1F14") // Hand-painted frontier red wax seal pip
+    val inkLockedPip    = Color.parseColor("#FF2E8B45") // Frontier emerald lock seal (continuous ORDER)
+    val inkLockedRing   = Color.parseColor("#FFFFE082") // Sunlit gold outer ring for locked indicator
 }
 
 internal fun View.animatePressScale(pressed: Boolean) {
@@ -69,11 +72,12 @@ class WwTouchControlsOverlay(
     context: Context,
     private val onCameraPadVec: (Int, Int) -> Unit,
     private val onShiftModeChanged: (armed: Boolean, held: Boolean) -> Unit,
-    private val onOrderModeChanged: (armed: Boolean, held: Boolean) -> Unit,
+    private val onOrderModeChanged: (armed: Boolean, locked: Boolean) -> Unit,
     private val onRotateTap: () -> Unit,
     private val onHeroTap: () -> Unit,
     private val onPlaceConfirmTap: () -> Unit = {},
-    private val onPlaceCancelTap: () -> Unit = {}
+    private val onPlaceCancelTap: () -> Unit = {},
+    private val canLockOrder: () -> Boolean = { true }
 ) : FrameLayout(context) {
 
     private var aspectFill = false
@@ -157,8 +161,10 @@ class WwTouchControlsOverlay(
             context = context,
             iconKind = IconKind.ORDER,
             label = "ORDER",
-            desc = "Order selected unit(s) to tapped location (Right-Click)",
-            onModeChanged = { armed, held -> onOrderModeChanged(armed, held) }
+            desc = "Tap for one-shot order, long-press to lock continuous orders until selection clears",
+            longPressLockMode = true,
+            canLock = canLockOrder,
+            onModeChanged = { armed, locked -> onOrderModeChanged(armed, locked) }
         )
 
         val btnSz = dpInt(56f)
@@ -230,6 +236,10 @@ class WwTouchControlsOverlay(
 
     fun disarmOrderIfOneShot() {
         btnOrder.disarmIfOneShot()
+    }
+
+    fun clearOrderLock() {
+        btnOrder.clearLock()
     }
 
     fun resetAll() {
@@ -745,13 +755,30 @@ class WwTouchControlsOverlay(
         private val iconKind: IconKind,
         private val label: String,
         desc: String,
-        private val onModeChanged: (armed: Boolean, held: Boolean) -> Unit
+        private val longPressLockMode: Boolean = false,
+        private val canLock: () -> Boolean = { true },
+        private val onModeChanged: (armed: Boolean, secondary: Boolean) -> Unit
     ) : View(context) {
 
         var idleAlpha: Float = 0.96f
         private var armed = false
         private var held = false
+        private var locked = false
+        private var pressing = false
+        private var longPressFired = false
         private var downMs = 0L
+
+        private val longPressRunnable = Runnable {
+            if (longPressLockMode && pressing && ctxIcon == null && canLock()) {
+                longPressFired = true
+                locked = true
+                armed = false
+                performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                onModeChanged(false, true)
+                refreshAlpha()
+                invalidate()
+            }
+        }
 
         private var ctxIcon: IconKind? = null
         private var ctxLabel: String? = null
@@ -771,13 +798,19 @@ class WwTouchControlsOverlay(
         private val pipStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = WwUiTokens.inkDark; style = Paint.Style.STROKE; strokeWidth = 1.1f * d
         }
+        private val lockPipFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = WwUiTokens.inkLockedPip; style = Paint.Style.FILL
+        }
+        private val lockPipRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = WwUiTokens.inkLockedRing; style = Paint.Style.STROKE; strokeWidth = 1.6f * d
+        }
 
         init {
             contentDescription = desc
         }
 
         fun refreshAlpha() {
-            alpha = if (ctxIcon != null || armed || held) 1.0f else idleAlpha
+            alpha = if (ctxIcon != null || armed || held || locked || pressing) 1.0f else idleAlpha
         }
 
         fun setContextualAction(
@@ -787,11 +820,15 @@ class WwTouchControlsOverlay(
             inkColor: Int,
             onTap: () -> Unit
         ) {
-            if (armed || held) {
+            removeCallbacks(longPressRunnable)
+            if (armed || held || locked) {
                 armed = false
                 held = false
+                locked = false
                 onModeChanged(false, false)
             }
+            pressing = false
+            longPressFired = false
             ctxIcon = icon
             ctxLabel = text
             ctxPlaqueStyle = plaqueStyle
@@ -804,10 +841,13 @@ class WwTouchControlsOverlay(
         }
 
         fun clearContextualAction() {
+            removeCallbacks(longPressRunnable)
             ctxIcon = null
             ctxLabel = null
             ctxOnTap = null
             ctxPressed = false
+            pressing = false
+            longPressFired = false
             contentDescription = label
             animatePressScale(false)
             refreshAlpha()
@@ -817,15 +857,28 @@ class WwTouchControlsOverlay(
         fun disarmIfOneShot() {
             if (armed && !held) {
                 armed = false
-                onModeChanged(false, false)
+                onModeChanged(false, if (longPressLockMode) locked else false)
+                refreshAlpha()
+                invalidate()
+            }
+        }
+
+        fun clearLock() {
+            if (locked) {
+                locked = false
+                onModeChanged(armed, false)
                 refreshAlpha()
                 invalidate()
             }
         }
 
         fun reset() {
+            removeCallbacks(longPressRunnable)
             armed = false
             held = false
+            locked = false
+            pressing = false
+            longPressFired = false
             ctxPressed = false
             animatePressScale(false)
             onModeChanged(false, false)
@@ -845,15 +898,61 @@ class WwTouchControlsOverlay(
                     }
                     MotionEvent.ACTION_UP -> {
                         val dt = ev.eventTime - downMs
+                        val slop = 16f * d
+                        val inside = ev.x in -slop..(width + slop) && ev.y in -slop..(height + slop)
                         ctxPressed = false
                         animatePressScale(false)
-                        if (dt < 400L) ctxOnTap?.invoke()
+                        if (dt < 650L && inside) ctxOnTap?.invoke()
                         invalidate()
                         return true
                     }
                     MotionEvent.ACTION_CANCEL -> {
                         ctxPressed = false
                         animatePressScale(false)
+                        invalidate()
+                        return true
+                    }
+                }
+                return true
+            }
+            if (longPressLockMode) {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downMs = ev.eventTime
+                        pressing = true
+                        longPressFired = false
+                        animatePressScale(true)
+                        removeCallbacks(longPressRunnable)
+                        postDelayed(longPressRunnable, 380L)
+                        refreshAlpha()
+                        invalidate()
+                        return true
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        removeCallbacks(longPressRunnable)
+                        pressing = false
+                        animatePressScale(false)
+                        if (!longPressFired) {
+                            if (locked || armed) {
+                                locked = false
+                                armed = false
+                                onModeChanged(false, false)
+                            } else {
+                                armed = true
+                                onModeChanged(true, false)
+                            }
+                        }
+                        longPressFired = false
+                        refreshAlpha()
+                        invalidate()
+                        return true
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        removeCallbacks(longPressRunnable)
+                        pressing = false
+                        longPressFired = false
+                        animatePressScale(false)
+                        refreshAlpha()
                         invalidate()
                         return true
                     }
@@ -916,18 +1015,25 @@ class WwTouchControlsOverlay(
                 return
             }
 
-            val lit = armed || held
+            val lit = armed || held || locked
             val style = when {
+                pressing && !lit -> WwHudArtCache.PlaqueStyle.PRESSED
                 lit -> WwHudArtCache.PlaqueStyle.FOCUS
                 else -> WwHudArtCache.PlaqueStyle.IDLE
             }
             WwHudArtCache.drawMenuButtonPlaque(canvas, dstRect, style, d)
 
-            NativeIcons.resolve(iconKind, held, lit)?.let { bmp ->
+            NativeIcons.resolve(iconKind, held || pressing, lit)?.let { bmp ->
                 WwHudArtCache.drawIconCentered(canvas, bmp, w * 0.5f, h * 0.41f, w * 0.56f, h * 0.46f)
             }
 
-            if (lit) {
+            if (locked) {
+                val px = w - pad - 8.5f * d
+                val py = pad + 8.5f * d
+                canvas.drawCircle(px, py, 4.4f * d, lockPipRing)
+                canvas.drawCircle(px, py, 3.2f * d, lockPipFill)
+                canvas.drawCircle(px, py, 3.2f * d, pipStroke)
+            } else if (lit) {
                 val px = w - pad - 8.5f * d
                 val py = pad + 8.5f * d
                 canvas.drawCircle(px, py, 3.0f * d, pipFill)
@@ -1016,10 +1122,12 @@ class WwTouchControlsOverlay(
                 }
                 MotionEvent.ACTION_UP -> {
                     val dt = ev.eventTime - downMs
+                    val slop = 16f * d
+                    val inside = ev.x in -slop..(width + slop) && ev.y in -slop..(height + slop)
                     pressed = false
                     refreshAlpha()
                     animatePressScale(false)
-                    if (dt < 300L) onQuickTap()
+                    if (dt < 650L && inside) onQuickTap()
                     invalidate()
                     return true
                 }

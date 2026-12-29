@@ -333,11 +333,12 @@ static void test_hooks_gate(WWProcess* p) {
     memcpy(p->cpu.mem + name_play, "PlayGui", 8);
     memcpy(p->cpu.mem + name_dlg,  "GameMenuGui", 12);
 
-    // Protect 0x008f3000, 0x008ec000, 0x0088b000, 0x00869000, and 0x00991000 for test globals
+    // Protect 0x008f3000, 0x008ec000, 0x0088b000, 0x00869000, 0x0089e000, and 0x00991000 for test globals
     ww_guest_protect_rw(p, 0x008f3000u, 0x1000u);
     ww_guest_protect_rw(p, 0x008ec000u, 0x1000u);
     ww_guest_protect_rw(p, 0x0088b000u, 0x1000u);
     ww_guest_protect_rw(p, 0x00869000u, 0x1000u);
+    ww_guest_protect_rw(p, 0x0089e000u, 0x1000u);
     ww_guest_protect_rw(p, 0x00991000u, 0x1000u);
     mem_wr_f32(p->cpu.mem, 0x008694d8u, 800.0f);
     mem_wr_f32(p->cpu.mem, 0x008694dcu, 600.0f);
@@ -497,6 +498,100 @@ static void test_hooks_gate(WWProcess* p) {
           "MainMenuGui snaps windowSize.x cleanly back to 1024");
     CHECK(fabsf(mem_rd_f32(p->cpu.mem, 0x008694d0u) - 1.0f) < 0.002f,
           "MainMenuGui restores gIconScaleX back to 1.0");
+
+    // Case 8: Live CmdStateTracker::hasSelection() tracking via RootGroup (0x0089e720)
+    // Back in PlayGui: attach synthetic RootGroup -> CmdStateTracker -> sel_mgr -> sel_list -> vec
+    mem_wr32(p->cpu.mem, root_va + 0x08u, name_play);
+    uint32_t root_grp   = ww_heap_alloc(p, 0x50, true);
+    uint32_t root_kids  = ww_heap_alloc(p, 16, true);
+    uint32_t tracker_va = ww_heap_alloc(p, 0x60, true);
+    uint32_t name_trk   = ww_heap_alloc(p, 32, true);
+    uint32_t sel_mgr    = ww_heap_alloc(p, 0x20, true);
+    uint32_t sel_list   = ww_heap_alloc(p, 0x40, true);
+    uint32_t sel_vec    = ww_heap_alloc(p, 0x10, true);
+    memcpy(p->cpu.mem + name_trk, "CmdStateTracker", 16);
+    mem_wr32(p->cpu.mem, root_kids, tracker_va);
+    mem_wr32(p->cpu.mem, root_grp + 0x38u, 1u);
+    mem_wr32(p->cpu.mem, root_grp + 0x40u, root_kids);
+    mem_wr32(p->cpu.mem, tracker_va + 0x08u, name_trk);
+    mem_wr32(p->cpu.mem, tracker_va + 0x48u, sel_mgr);
+    mem_wr32(p->cpu.mem, sel_mgr + 0x10u, sel_list);
+    mem_wr32(p->cpu.mem, sel_list + 0x38u, sel_vec);
+    mem_wr32(p->cpu.mem, sel_vec + 0x04u, 0x06100000u); // begin
+    mem_wr32(p->cpu.mem, sel_vec + 0x08u, 0x06100004u); // end (1 selected settler)
+    mem_wr32(p->cpu.mem, 0x0089e720u, root_grp);
+    ww2_hooks_tick(p);
+    CHECK((ww_get_ui_state(p) & WW_STATE_HAS_SELECTION) != 0u,
+          "Selected settler in CmdStateTracker sets WW_STATE_HAS_SELECTION");
+
+    // Deselect settler (end == begin) -> WW_STATE_HAS_SELECTION must clear!
+    mem_wr32(p->cpu.mem, sel_vec + 0x08u, 0x06100000u);
+    ww2_hooks_tick(p);
+    CHECK((ww_get_ui_state(p) & WW_STATE_HAS_SELECTION) == 0u,
+          "Cleared CmdStateTracker selection clears WW_STATE_HAS_SELECTION");
+    mem_wr32(p->cpu.mem, 0x0089e720u, 0u);
+}
+
+static void test_keyboard_mapping(WWProcess* p) {
+    uint32_t d = 0;
+    // MAPVK_VSC_TO_VK (type=1): critical for Torque WinInput::buildCharMap (sub_5f8fd0)
+    {
+        uint32_t a[2] = { 0x13u, 1u }; // scancode 0x13 -> VK_R ('R')
+        CHECK(call_stdcall_thunk(p, "USER32.dll", "MapVirtualKeyW", a, 2, &d) == (uint32_t)'R' && d == 0,
+              "MapVirtualKeyW(0x13, VSC_TO_VK) == 'R'");
+    }
+    {
+        uint32_t a[2] = { 0x30u, 1u }; // scancode 0x30 -> VK_B ('B')
+        CHECK(call_stdcall_thunk(p, "USER32.dll", "MapVirtualKeyW", a, 2, &d) == (uint32_t)'B' && d == 0,
+              "MapVirtualKeyW(0x30, VSC_TO_VK) == 'B'");
+    }
+    {
+        uint32_t a[2] = { 0x11u, 1u }; // scancode 0x11 -> VK_W ('W')
+        CHECK(call_stdcall_thunk(p, "USER32.dll", "MapVirtualKeyW", a, 2, &d) == (uint32_t)'W' && d == 0,
+              "MapVirtualKeyW(0x11, VSC_TO_VK) == 'W'");
+    }
+    {
+        uint32_t a[2] = { (uint32_t)'R', 0u }; // MAPVK_VK_TO_VSC
+        CHECK(call_stdcall_thunk(p, "USER32.dll", "MapVirtualKeyA", a, 2, &d) == 0x13u && d == 0,
+              "MapVirtualKeyA('R', VK_TO_VSC) == 0x13");
+    }
+    {
+        uint32_t a[2] = { 0xBDu, 2u }; // MAPVK_VK_TO_CHAR
+        CHECK(call_stdcall_thunk(p, "USER32.dll", "MapVirtualKeyA", a, 2, &d) == (uint32_t)'-' && d == 0,
+              "MapVirtualKeyA(VK_OEM_MINUS, VK_TO_CHAR) == '-'");
+    }
+
+    // ToAscii / ToUnicode: unshifted, shifted, and Ctrl+Alt (buildCharMap AltGr probe)
+    uint32_t ks_va  = ww_heap_alloc(p, 256, true);
+    uint32_t out_va = ww_heap_alloc(p, 16, true);
+    {
+        uint32_t a[5] = { (uint32_t)'R', 0x13u, ks_va, out_va, 0u };
+        uint32_t n = call_stdcall_thunk(p, "USER32.dll", "ToAscii", a, 5, &d);
+        CHECK(n == 1u && mem_rd16(p->cpu.mem, out_va) == (uint16_t)'r' && d == 0,
+              "ToAscii('R', unshifted) -> 'r'");
+    }
+    mem_wr8(p->cpu.mem, ks_va + 0x10u, 0x80u); // VK_SHIFT down
+    {
+        uint32_t a[5] = { (uint32_t)'R', 0x13u, ks_va, out_va, 0u };
+        uint32_t n = call_stdcall_thunk(p, "USER32.dll", "ToAscii", a, 5, &d);
+        CHECK(n == 1u && mem_rd16(p->cpu.mem, out_va) == (uint16_t)'R' && d == 0,
+              "ToAscii('R', shifted) -> 'R'");
+    }
+    {
+        uint32_t a[6] = { (uint32_t)'1', 0x02u, ks_va, out_va, 3u, 0u };
+        uint32_t n = call_stdcall_thunk(p, "USER32.dll", "ToUnicode", a, 6, &d);
+        CHECK(n == 1u && mem_rd16(p->cpu.mem, out_va) == (uint16_t)'!' && d == 0,
+              "ToUnicode('1', shifted) -> '!'");
+    }
+    mem_wr8(p->cpu.mem, ks_va + 0x10u, 0x00u);
+    mem_wr8(p->cpu.mem, ks_va + 0x11u, 0x80u); // VK_CONTROL
+    mem_wr8(p->cpu.mem, ks_va + 0x12u, 0x80u); // VK_MENU (AltGr)
+    {
+        uint32_t a[5] = { (uint32_t)'R', 0x13u, ks_va, out_va, 0u };
+        uint32_t n = call_stdcall_thunk(p, "USER32.dll", "ToAscii", a, 5, &d);
+        CHECK(n == 0u && mem_rd16(p->cpu.mem, out_va) == 0u && d == 0,
+              "ToAscii('R', Ctrl+Alt) returns 0 for US-QWERTY");
+    }
 }
 
 int main(void) {
@@ -521,6 +616,7 @@ int main(void) {
     test_runtime_crash_guards(p);
     test_gl_and_al_abi(p);
     test_hooks_gate(p);
+    test_keyboard_mapping(p);
 
     ww_process_shutdown(p);
     free(p);

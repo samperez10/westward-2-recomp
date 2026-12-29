@@ -37,6 +37,7 @@ extern "C" {
 #define WW_STATE_FIRST_FRAME    (1u << 5)
 #define WW_STATE_PLACING_BLDG   (1u << 6)
 #define WW_STATE_CAN_ROTATE_BLDG (1u << 7)
+#define WW_STATE_HAS_SELECTION  (1u << 8)
 
 struct WWProcess;
 typedef void (*WWThunkHandler)(struct WWProcess* p);
@@ -232,6 +233,7 @@ typedef struct WWProcess {
     bool in_gameplay_gui;
     bool placing_building;
     bool can_rotate_building;
+    bool has_selection;
     char root_gui_name[64];
     char top_gui_name[64];
     int32_t canvas_layers;

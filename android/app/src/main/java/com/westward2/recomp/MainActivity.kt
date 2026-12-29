@@ -63,6 +63,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         private const val STATE_FIRST_FRAME     = 1 shl 5
         private const val STATE_PLACING_BLDG    = 1 shl 6
         private const val STATE_CAN_ROTATE_BLDG = 1 shl 7
+        private const val STATE_HAS_SELECTION   = 1 shl 8
 
         private const val PREFS_NAME = "westward2_prefs"
         private const val PREF_VIEW_MODE = "view_mode_v2"
@@ -108,7 +109,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var shiftArmed = false
     private var shiftHeld = false
     private var orderArmed = false
-    private var orderHeld = false
+    private var orderLocked = false
+    private var hasSelection = false
     private var placingBuilding = false
     private var canRotateBuilding = false
     private var placePreviewX = 0f
@@ -222,10 +224,16 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 }
             }
 
-            // Sync active 3D building placement mode (PlayGui attached ghost at 0x0088ba38)
-            // and native rotation eligibility (PlayGui BuildingRotate1/2/3 live disabled state)
-            val nowPlacing = (st and STATE_PLACING_BLDG) != 0 && (st and STATE_IN_GAME) != 0
+            // Sync active 3D building placement mode (PlayGui attached ghost at 0x0088ba38),
+            // native rotation eligibility (PlayGui BuildingRotate1/2/3), and live settler selection
+            val nowInGame = (st and STATE_IN_GAME) != 0
+            val nowPlacing = (st and STATE_PLACING_BLDG) != 0 && nowInGame
             val nowCanRotate = nowPlacing && (st and STATE_CAN_ROTATE_BLDG) != 0
+            val nowHasSelection = (st and STATE_HAS_SELECTION) != 0 && nowInGame
+            hasSelection = nowHasSelection
+            if (orderLocked && (!nowHasSelection || nowPlacing || !nowInGame)) {
+                touchControls.clearOrderLock()
+            }
             if (nowPlacing != placingBuilding || nowCanRotate != canRotateBuilding) {
                 val enteredPlacement = nowPlacing && !placingBuilding
                 placingBuilding = nowPlacing
@@ -339,10 +347,11 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 shiftArmed = armed
                 shiftHeld = held
             },
-            onOrderModeChanged = { armed, held ->
+            onOrderModeChanged = { armed, locked ->
                 orderArmed = armed
-                orderHeld = held
+                orderLocked = locked
             },
+            canLockOrder = { hasSelection && !placingBuilding },
             onRotateTap = {
                 if (placingBuilding && canRotateBuilding) {
                     nativeKey('R'.code, true)
@@ -869,12 +878,13 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         return margin > 8f && (x < margin || x > vw - margin)
     }
 
-    private fun isInPlayfieldForPlacement(y: Float): Boolean {
+    private fun isInPlayfield(y: Float): Boolean {
         val vh = gameView.height.toFloat()
         if (vh <= 0f) return true
         val ny = y / vh
-        // Top HUD bar (Menu/Store/Town/Quests) is ny < 0.075; bottom Build/Minimap HUD is ny > 0.72
-        return ny in 0.075f..0.72f
+        // Top HUD bar (Menu/Store/Town/Quests) is ny < 0.075;
+        // bottom HUD (including native BuildingRotate1/2/3 at y=512..570 -> ny=0.667..0.742) is ny >= 0.655
+        return ny in 0.075f..0.655f
     }
 
     // ---- Multi-Touch Westward II 3D RTS Gesture Controller ----
@@ -897,8 +907,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 lastX = ev.x
                 lastY = ev.y
                 val useShift = shiftArmed || shiftHeld
-                val useOrder = orderArmed || orderHeld
-                if (placingBuilding && !useOrder && isInPlayfieldForPlacement(lastY)) {
+                val inPlayfield = isInPlayfield(lastY)
+                val useOrder = orderArmed || (orderLocked && inPlayfield)
+                if (placingBuilding && !useOrder && inPlayfield) {
                     // Safe 2-step building placement: dragging on the 3D playfield moves the ghost
                     // blueprint smoothly WITHOUT sending BTN_LEFT (zero accidental deployments!).
                     gestureMode = GestureMode.ONE_FINGER_PLACE_PREVIEW
@@ -1350,7 +1361,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 • Left Compass Pad: 360° analog pan (docked in Classic 4:3; floating on-demand along the left edge in Wide modes so you can pan while dragging a settler's dotted line!)
 
                 ACTION PLAQUES (IN-GAME)
-                • ORDER (Flag): Tap once to arm gold -> tap any spot, building, or bandit to order selected unit(s) there (or hold for rapid orders)
+                • ORDER (Flag): Tap once for a single Right-Click order; long-press while a settler is selected to lock continuous orders (emerald ring) so you can tap freely while they move — auto-clears when focus is lost or tapped again
                 • SHIFT (Multi-Select): Tap to arm or hold to add/remove units from selection
                 • ROT (Rotate Arrow): Rotate 3D building before placing (R)
                 • HERO (Sheriff Star): Jump camera to Hero / cycle Heroes (F1)

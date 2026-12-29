@@ -33,6 +33,7 @@
 #include <string.h>
 
 #define WW2_VA_CANVAS_PTR         0x008f3a08u
+#define WW2_VA_ROOTGROUP_PTR      0x0089e720u
 #define WW2_VA_GUITEXTEDIT_VTABLE 0x007ca0c4u
 #define WW2_VA_SLTEXTEDIT_VTABLE  0x007a6154u
 #define WW2_VA_ATTACHED_OBJ       0x0088ba38u
@@ -168,6 +169,7 @@ static uint32_t g_wide_play_va = 0u;
 static int32_t g_wide_applied_w = 0;
 static uint32_t g_rot_play_va = 0u;
 static uint32_t g_rot_btn_va[3] = { 0u, 0u, 0u };
+static uint32_t g_cmd_tracker_va = 0u;
 
 void ww2_hooks_reset(void) {
     g_rtti_bad_inptr_logs = 0;
@@ -181,6 +183,7 @@ void ww2_hooks_reset(void) {
     g_wide_applied_w = 0;
     g_rot_play_va = 0u;
     g_rot_btn_va[0] = g_rot_btn_va[1] = g_rot_btn_va[2] = 0u;
+    g_cmd_tracker_va = 0u;
 }
 
 /* Locate Westward II's native BuildingRotate1/2/3 SLImage controls inside PlayGui
@@ -227,6 +230,58 @@ static bool query_can_rotate_building(WWProcess* p, uint32_t play_va) {
         }
     }
     return false;
+}
+
+/* Locate Westward II's named CmdStateTracker SimObject inside RootGroup (0x0089e720)
+ * and evaluate CmdStateTracker::hasSelection() (sub_486a10 + sub_47a130) in O(1):
+ *   tracker+0x48 -> sel_mgr+0x10 -> sel_list+0x38 -> (vec.end > vec.begin) */
+static uint32_t find_sim_named_recursive(WWProcess* p, uint32_t node_va, const char* want, int depth) {
+    if (depth > 3 || !va_readable(p, node_va, 0x44u)) return 0u;
+    char cname[64];
+    if (read_sim_name(p, node_va, cname, sizeof(cname)) && strcmp(cname, want) == 0) {
+        return node_va;
+    }
+    uint8_t* mem = p->cpu.mem;
+    int32_t count = (int32_t)mem_rd32(mem, node_va + 0x38u);
+    uint32_t list_va = mem_rd32(mem, node_va + 0x40u);
+    if (count <= 0 || count > 2048 || !va_readable(p, list_va, (uint32_t)count * 4u)) return 0u;
+    for (int32_t i = 0; i < count; i++) {
+        uint32_t cva = mem_rd32(mem, list_va + (uint32_t)i * 4u);
+        if (!va_readable(p, cva, 0x10u)) continue;
+        if (read_sim_name(p, cva, cname, sizeof(cname)) && strcmp(cname, want) == 0) {
+            return cva;
+        }
+        if (depth < 2) {
+            uint32_t hit = find_sim_named_recursive(p, cva, want, depth + 1);
+            if (hit) return hit;
+        }
+    }
+    return 0u;
+}
+
+static bool query_has_selection(WWProcess* p) {
+    if (!p || !p->cpu.mem) return false;
+    uint8_t* mem = p->cpu.mem;
+    char cname[64];
+    if (!g_cmd_tracker_va || !va_readable(p, g_cmd_tracker_va, 0x50u) ||
+        !read_sim_name(p, g_cmd_tracker_va, cname, sizeof(cname)) ||
+        strcmp(cname, "CmdStateTracker") != 0) {
+        g_cmd_tracker_va = 0u;
+        if (!va_readable(p, WW2_VA_ROOTGROUP_PTR, 4u)) return false;
+        uint32_t root_grp = mem_rd32(mem, WW2_VA_ROOTGROUP_PTR);
+        if (!root_grp) return false;
+        g_cmd_tracker_va = find_sim_named_recursive(p, root_grp, "CmdStateTracker", 0);
+        if (!g_cmd_tracker_va) return false;
+    }
+    uint32_t sel_mgr = mem_rd32(mem, g_cmd_tracker_va + 0x48u);
+    if (!va_readable(p, sel_mgr, 0x14u)) return false;
+    uint32_t sel_list = mem_rd32(mem, sel_mgr + 0x10u);
+    if (!va_readable(p, sel_list, 0x3cu)) return false;
+    uint32_t vec = mem_rd32(mem, sel_list + 0x38u);
+    if (!va_readable(p, vec, 0x0cu)) return false;
+    uint32_t beg = mem_rd32(mem, vec + 0x04u);
+    uint32_t end = mem_rd32(mem, vec + 0x08u);
+    return (beg != 0u && end > beg);
 }
 
 /* Mirror Torque's Platform::setWindowSize (sub_601540) verbatim so SLImage / SLTextImage
@@ -516,6 +571,7 @@ void ww2_hooks_tick(WWProcess* p) {
     if (!on_play) {
         g_rot_play_va = 0u;
         g_rot_btn_va[0] = g_rot_btn_va[1] = g_rot_btn_va[2] = 0u;
+        g_cmd_tracker_va = 0u;
     }
     bool in_play = on_play && !has_modal && !p->ime_visible;
     p->in_gameplay_gui = in_play;
@@ -524,6 +580,7 @@ void ww2_hooks_tick(WWProcess* p) {
         ? mem_rd32(mem, WW2_VA_ATTACHED_OBJ) : 0u;
     p->placing_building = in_play && (attached_va != 0u);
     p->can_rotate_building = p->placing_building && query_can_rotate_building(p, root_va);
+    p->has_selection = in_play && query_has_selection(p);
     if (in_play) {
         p->last_gameplay_frame = p->frame_count;
     } else {
@@ -559,5 +616,6 @@ uint32_t ww_get_ui_state(WWProcess* p) {
     if (p->first_nonblack_presented) st |= WW_STATE_FIRST_FRAME;
     if (p->placing_building) st |= WW_STATE_PLACING_BLDG;
     if (p->can_rotate_building) st |= WW_STATE_CAN_ROTATE_BLDG;
+    if (p->has_selection) st |= WW_STATE_HAS_SELECTION;
     return st;
 }
