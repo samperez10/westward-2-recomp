@@ -1,5 +1,6 @@
 package com.westward2.recomp
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
@@ -10,29 +11,34 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 
 /**
  * Minimal, unobtrusive right-edge Quick Menu for Westward II on Android.
- * Matches Westward II's frontier-wood & parchment HUD aesthetic:
+ * Matches Westward II's frontier-wood & parchment HUD aesthetic with concentric radii,
+ * tactile 0.96 press feedback, and reduced-motion-safe 150ms drawer transitions:
  *   1. Display: FIT 4:3 / FILL
  *   2. Touch Pad: ON / OFF
- *   3. Audio: ON / MUTED
- *   4. FPS Counter: OFF / ON
- *   5. Controls & Help
- *   6. Menu / Back (ESC)
- *   7. Exit Game
+ *   3. Cam Speed: Slow / Normal / Fast
+ *   4. Audio: ON / MUTED
+ *   5. FPS Counter: OFF / ON
+ *   6. Controls & Help
+ *   7. Menu / Back (ESC)
+ *   8. Exit Game
  */
 class WwQuickMenuOverlay(
     context: Context,
     initialAspectFill: Boolean = false,
     initialTouchPad: Boolean = true,
+    initialCamSpeedLevel: Int = 1, // 0 = Slow (28), 1 = Normal (45), 2 = Fast (70)
     initialMuted: Boolean = false,
     initialShowFps: Boolean = false,
     private val onToggleAspect: (Boolean) -> Unit,
     private val onToggleTouchPad: (Boolean) -> Unit,
+    private val onCycleCamSpeed: (Int) -> Unit,
     private val onToggleMute: (Boolean) -> Unit,
     private val onToggleFps: (Boolean) -> Unit,
     private val onOpenHelp: () -> Unit,
@@ -42,6 +48,7 @@ class WwQuickMenuOverlay(
 
     private var aspectFill = initialAspectFill
     private var touchPadEnabled = initialTouchPad
+    private var camSpeedLevel = initialCamSpeedLevel.coerceIn(0, 2)
     private var muted = initialMuted
     private var showFps = initialShowFps
     private var expanded = false
@@ -51,6 +58,7 @@ class WwQuickMenuOverlay(
     private lateinit var drawerView: LinearLayout
     private lateinit var btnAspect: TextView
     private lateinit var btnTouchPad: TextView
+    private lateinit var btnCamSpeed: TextView
     private lateinit var btnMute: TextView
     private lateinit var btnFps: TextView
 
@@ -61,23 +69,26 @@ class WwQuickMenuOverlay(
     private fun dp(v: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
 
+    private fun camSpeedLabel(): String = when (camSpeedLevel) {
+        0 -> "Cam Speed: Slow"
+        2 -> "Cam Speed: Fast"
+        else -> "Cam Speed: Normal"
+    }
+
     init {
         isClickable = false
         isFocusable = false
 
-        val woodDark = Color.parseColor("#E63B2412")
-        val goldBorder = Color.parseColor("#FFC89B54")
-        val parchmentText = Color.parseColor("#FFF7E9CE")
-
         tabView = TextView(context).apply {
             text = "‹"
-            setTextColor(parchmentText)
+            contentDescription = "Open Quick Menu"
+            setTextColor(WwUiTokens.inkPrimary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
-                setColor(woodDark)
-                setStroke(dp(1), goldBorder)
+                setColor(WwUiTokens.surfaceElevated)
+                setStroke(dp(1), WwUiTokens.borderStructure)
                 cornerRadii = floatArrayOf(
                     dp(12).toFloat(), dp(12).toFloat(), 0f, 0f,
                     0f, 0f, dp(12).toFloat(), dp(12).toFloat()
@@ -90,26 +101,28 @@ class WwQuickMenuOverlay(
         }
         addView(tabView, tabLp)
 
+        // Concentric radii: outer 18dp = inner button 8dp + 10dp padding
         drawerView = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            setPadding(dp(12), dp(12), dp(12), dp(12))
+            setPadding(dp(10), dp(10), dp(10), dp(10))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F02E1B0E"))
-                setStroke(dp(2), goldBorder)
-                cornerRadius = dp(12).toFloat()
+                setColor(Color.parseColor("#F22B180B"))
+                setStroke(dp(2), WwUiTokens.borderStructure)
+                cornerRadius = dp(18).toFloat()
             }
+            elevation = dp(8).toFloat()
             setOnTouchListener { _, _ -> true }
         }
 
         val header = TextView(context).apply {
             text = "WESTWARD II"
-            setTextColor(goldBorder)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(WwUiTokens.borderStructure)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.DEFAULT_BOLD
-            letterSpacing = 0.12f
+            letterSpacing = 0.14f
             gravity = Gravity.CENTER
-            setPadding(0, 0, 0, dp(8))
+            setPadding(0, dp(2), 0, dp(8))
         }
         drawerView.addView(header)
 
@@ -122,6 +135,11 @@ class WwQuickMenuOverlay(
             touchPadEnabled = !touchPadEnabled
             btnTouchPad.text = if (touchPadEnabled) "Touch Pad: ON" else "Touch Pad: OFF"
             onToggleTouchPad(touchPadEnabled)
+        }
+        btnCamSpeed = makeItem(camSpeedLabel()) {
+            camSpeedLevel = (camSpeedLevel + 1) % 3
+            btnCamSpeed.text = camSpeedLabel()
+            onCycleCamSpeed(camSpeedLevel)
         }
         btnMute = makeItem(if (muted) "Audio: MUTED" else "Audio: ON") {
             muted = !muted
@@ -141,20 +159,21 @@ class WwQuickMenuOverlay(
             closeDrawer()
             onSendEscape()
         }
-        val btnExit = makeItem("Exit Game", Color.parseColor("#FF7A281E")) {
+        val btnExit = makeItem("Exit Game", WwUiTokens.destructiveBg) {
             closeDrawer()
             onRequestExit()
         }
 
         drawerView.addView(btnAspect)
         drawerView.addView(btnTouchPad)
+        drawerView.addView(btnCamSpeed)
         drawerView.addView(btnMute)
         drawerView.addView(btnFps)
         drawerView.addView(btnHelp)
         drawerView.addView(btnEsc)
         drawerView.addView(btnExit)
 
-        val drawerLp = LayoutParams(dp(200), LayoutParams.WRAP_CONTENT).apply {
+        val drawerLp = LayoutParams(dp(208), LayoutParams.WRAP_CONTENT).apply {
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
             marginEnd = dp(34)
         }
@@ -170,11 +189,11 @@ class WwQuickMenuOverlay(
     ): TextView {
         return TextView(context).apply {
             text = label
-            setTextColor(Color.parseColor("#FFF7E9CE"))
+            setTextColor(WwUiTokens.inkPrimary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            setPadding(dp(10), dp(8), dp(10), dp(8))
+            setPadding(dp(10), dp(7), dp(10), dp(7))
             background = GradientDrawable().apply {
                 setColor(bgColor)
                 setStroke(dp(1), Color.parseColor("#99D9AF6B"))
@@ -186,6 +205,13 @@ class WwQuickMenuOverlay(
             ).apply {
                 bottomMargin = dp(5)
             }
+            setOnTouchListener { v, ev ->
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> v.animatePressScale(true)
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> v.animatePressScale(false)
+                }
+                false
+            }
             setOnClickListener { onClick() }
         }
     }
@@ -195,8 +221,24 @@ class WwQuickMenuOverlay(
     fun closeDrawer() {
         if (!expanded) return
         expanded = false
-        drawerView.visibility = View.GONE
         tabView.text = "‹"
+        if (!ValueAnimator.areAnimatorsEnabled()) {
+            drawerView.visibility = View.GONE
+            scheduleFade()
+            return
+        }
+        drawerView.animate().cancel()
+        drawerView.animate()
+            .alpha(0f)
+            .translationX(dp(12).toFloat())
+            .setDuration(150L)
+            .setInterpolator(DecelerateInterpolator())
+            .withEndAction {
+                drawerView.visibility = View.GONE
+                drawerView.translationX = 0f
+                drawerView.alpha = 1f
+            }
+            .start()
         scheduleFade()
     }
 
@@ -206,11 +248,24 @@ class WwQuickMenuOverlay(
         tabView.alpha = 1.0f
         if (expanded) {
             tabView.text = "›"
+            drawerView.animate().cancel()
             drawerView.visibility = View.VISIBLE
+            if (ValueAnimator.areAnimatorsEnabled()) {
+                drawerView.alpha = 0f
+                drawerView.translationX = dp(12).toFloat()
+                drawerView.animate()
+                    .alpha(1f)
+                    .translationX(0f)
+                    .setDuration(180L)
+                    .setInterpolator(DecelerateInterpolator())
+                    .start()
+            } else {
+                drawerView.alpha = 1f
+                drawerView.translationX = 0f
+            }
         } else {
-            tabView.text = "‹"
-            drawerView.visibility = View.GONE
-            scheduleFade()
+            expanded = true
+            closeDrawer()
         }
     }
 

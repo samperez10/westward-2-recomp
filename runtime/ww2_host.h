@@ -234,9 +234,10 @@ typedef struct WWProcess {
     // Last error message
     char last_error[384];
 
-    // Android virtual 360° analog camera pad (-1000..1000 per axis)
+    // Android virtual 360° analog camera pad (-1000..1000 per axis) & speed scale (28/45/70%)
     atomic_int cam_pad_dx;
     atomic_int cam_pad_dy;
+    atomic_int cam_speed_pct;
     uint8_t cam_pad_keys_mask; // Active WASD bits synthesized if needed
 } WWProcess;
 
@@ -369,6 +370,7 @@ void ww_call_guest_stdcall4(WWProcess* p, uint32_t fn_va, uint32_t a0, uint32_t 
 // Engine hooks & UI state introspection (runtime/ww2_hooks.c)
 void     ww2_hooks_reset(void);
 void     ww2_hooks_pre_render(WWProcess* p);
+void     ww2_hooks_apply_camera_pad(WWProcess* p);
 void     ww2_hooks_tick(WWProcess* p);
 uint32_t ww_get_ui_state(WWProcess* p);
 

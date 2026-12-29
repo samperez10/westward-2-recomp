@@ -70,13 +70,73 @@ static bool is_nonmodal_hud_overlay(const char* name) {
 }
 
 static bool g_pad_was_active = false;
+static float g_cam_cur_x = 0.0f;
+static float g_cam_cur_y = 0.0f;
+static uint64_t g_cam_step_frame = (uint64_t)-1;
 static char g_last_canvas_summary[256] = "";
 static bool g_trace_gui_checked = false;
 static bool g_trace_gui = false;
 
 void ww2_hooks_reset(void) {
     g_pad_was_active = false;
+    g_cam_cur_x = 0.0f;
+    g_cam_cur_y = 0.0f;
+    g_cam_step_frame = (uint64_t)-1;
     g_last_canvas_summary[0] = '\0';
+}
+
+/* Smoothly apply the 360-degree analog camera pad directly to Torque's MoveManager
+ * globals (0x008ec3d8/dc/e8/ec). Called both at frame end AND right as PeekMessage
+ * finishes draining WM_MOUSEMOVE so PlayGui::onMouseMove -> handleCameraMove() can
+ * never wipe out camera panning while the player is dragging a settler's dotted line! */
+void ww2_hooks_apply_camera_pad(WWProcess* p) {
+    if (!p || !p->cpu.mem) return;
+    uint8_t* mem = p->cpu.mem;
+
+    int dx = atomic_load(&p->cam_pad_dx);
+    int dy = atomic_load(&p->cam_pad_dy);
+    if (!p->in_gameplay_gui) {
+        dx = 0;
+        dy = 0;
+    }
+    if (dx < -1000) dx = -1000;
+    if (dx > 1000)  dx = 1000;
+    if (dy < -1000) dy = -1000;
+    if (dy > 1000)  dy = 1000;
+
+    int pct = atomic_load(&p->cam_speed_pct);
+    if (pct <= 0) pct = 45; // Comfortable default 0.45x speed (Slow 28 / Normal 45 / Fast 70)
+    float scale = (float)pct / 100.0f;
+    float target_x = ((float)dx / 1000.0f) * scale;
+    float target_y = ((float)dy / 1000.0f) * scale;
+
+    // Step smooth exponential low-pass damping once per rendered frame
+    if (p->frame_count != g_cam_step_frame) {
+        g_cam_step_frame = p->frame_count;
+        const float alpha = (dx != 0 || dy != 0) ? 0.28f : 0.38f;
+        g_cam_cur_x += (target_x - g_cam_cur_x) * alpha;
+        g_cam_cur_y += (target_y - g_cam_cur_y) * alpha;
+        if (g_cam_cur_x > -0.004f && g_cam_cur_x < 0.004f) g_cam_cur_x = 0.0f;
+        if (g_cam_cur_y > -0.004f && g_cam_cur_y < 0.004f) g_cam_cur_y = 0.0f;
+    }
+
+    if (p->in_gameplay_gui && (g_cam_cur_x != 0.0f || g_cam_cur_y != 0.0f)) {
+        float fwd  = (g_cam_cur_y < 0.0f) ? -g_cam_cur_y : 0.0f;
+        float back = (g_cam_cur_y > 0.0f) ?  g_cam_cur_y : 0.0f;
+        float left = (g_cam_cur_x < 0.0f) ? -g_cam_cur_x : 0.0f;
+        float rgt  = (g_cam_cur_x > 0.0f) ?  g_cam_cur_x : 0.0f;
+        mem_wr_f32(mem, WW2_VA_MV_FORWARD,  fwd);
+        mem_wr_f32(mem, WW2_VA_MV_BACKWARD, back);
+        mem_wr_f32(mem, WW2_VA_MV_LEFT,     left);
+        mem_wr_f32(mem, WW2_VA_MV_RIGHT,    rgt);
+        g_pad_was_active = true;
+    } else if (g_pad_was_active) {
+        mem_wr_f32(mem, WW2_VA_MV_FORWARD,  0.0f);
+        mem_wr_f32(mem, WW2_VA_MV_BACKWARD, 0.0f);
+        mem_wr_f32(mem, WW2_VA_MV_LEFT,     0.0f);
+        mem_wr_f32(mem, WW2_VA_MV_RIGHT,    0.0f);
+        g_pad_was_active = false;
+    }
 }
 
 /* Called right before GuiCanvas::renderFrame (0x00581d70) so Torque never draws
@@ -196,29 +256,7 @@ void ww2_hooks_tick(WWProcess* p) {
     }
 
     // 5. Smooth 360-degree Analog Camera Panning via Torque MoveManager globals
-    int dx = atomic_load(&p->cam_pad_dx);
-    int dy = atomic_load(&p->cam_pad_dy);
-    if (in_play && (dx != 0 || dy != 0)) {
-        if (dx < -1000) dx = -1000;
-        if (dx > 1000)  dx = 1000;
-        if (dy < -1000) dy = -1000;
-        if (dy > 1000)  dy = 1000;
-        float fwd  = (dy < 0) ? (float)(-dy) / 1000.0f : 0.0f;
-        float back = (dy > 0) ? (float)(dy)  / 1000.0f : 0.0f;
-        float left = (dx < 0) ? (float)(-dx) / 1000.0f : 0.0f;
-        float rgt  = (dx > 0) ? (float)(dx)  / 1000.0f : 0.0f;
-        mem_wr_f32(mem, WW2_VA_MV_FORWARD,  fwd);
-        mem_wr_f32(mem, WW2_VA_MV_BACKWARD, back);
-        mem_wr_f32(mem, WW2_VA_MV_LEFT,     left);
-        mem_wr_f32(mem, WW2_VA_MV_RIGHT,    rgt);
-        g_pad_was_active = true;
-    } else if (g_pad_was_active) {
-        mem_wr_f32(mem, WW2_VA_MV_FORWARD,  0.0f);
-        mem_wr_f32(mem, WW2_VA_MV_BACKWARD, 0.0f);
-        mem_wr_f32(mem, WW2_VA_MV_LEFT,     0.0f);
-        mem_wr_f32(mem, WW2_VA_MV_RIGHT,    0.0f);
-        g_pad_was_active = false;
-    }
+    ww2_hooks_apply_camera_pad(p);
 }
 
 uint32_t ww_get_ui_state(WWProcess* p) {

@@ -1,5 +1,6 @@
 package com.westward2.recomp
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -10,8 +11,10 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -20,25 +23,69 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
+ * Semantic Frontier color tokens shared across Android touch controls & Quick Menu.
+ * Contrast verified:
+ *  - inkPrimary (#FFF7E9CE) on surfaceElevated (#E63D2412) >= 10.6:1 (AAA)
+ *  - inkArmed   (#FF1E1006) on accentFill      (#FFE6AF4B) >=  8.9:1 (AAA)
+ *  - inkPrimary (#FFF7E9CE) on destructiveBg   (#FF7A241A) >=  7.1:1 (AAA)
+ */
+internal object WwUiTokens {
+    val surfaceBase     = Color.parseColor("#D826150A")
+    val surfaceElevated = Color.parseColor("#E63D2412")
+    val surfacePressed  = Color.parseColor("#F25C3618")
+    val borderStructure = Color.parseColor("#E6C89B54")
+    val borderBevel     = Color.parseColor("#38FFF2D6")
+    val shadowSoft      = Color.parseColor("#66090402")
+
+    val accentFill      = Color.parseColor("#F5E6AF4B")
+    val accentBorder    = Color.parseColor("#FFFFE9A6")
+    val accentGlow      = Color.parseColor("#55FFD670")
+
+    val inkPrimary      = Color.parseColor("#FFF7E9CE")
+    val inkMuted        = Color.parseColor("#B8F7E9CE")
+    val inkArmed        = Color.parseColor("#FF1E1006")
+    val destructiveBg   = Color.parseColor("#FF7A241A")
+
+    val puckFill        = Color.parseColor("#F06A4020")
+    val puckRim         = Color.parseColor("#FFF2CA7E")
+}
+
+internal fun View.animatePressScale(pressed: Boolean) {
+    val target = if (pressed) 0.96f else 1.0f
+    if (!ValueAnimator.areAnimatorsEnabled()) {
+        scaleX = target
+        scaleY = target
+        return
+    }
+    animate().cancel()
+    animate()
+        .scaleX(target)
+        .scaleY(target)
+        .setDuration(150L)
+        .setInterpolator(DecelerateInterpolator())
+        .start()
+}
+
+/**
  * Western-styled simultaneous 3D RTS touch controls for Westward II on Android:
- *  - Bottom-Left: 360-degree analog Compass Camera Pad driving Torque's MoveManager
- *    ($mvForwardAction / $mvBackwardAction / $mvLeftAction / $mvRightAction) directly
- *    with zero cursor interference, simultaneous with right-hand taps/lasso.
- *  - Bottom-Right: Compact wooden-plaque action buttons matching Westward II's controls:
- *      - HERO : Quick tap snaps to / cycles Hero (F1)
- *      - ROT  : Quick tap rotates 3D building during placement (R)
- *      - SHIFT: Tap to arm one-shot Shift-Click (multi-select/queue) or hold for rapid Shift-Clicks
- *      - R-CLK: Quick tap sends Right-Click (cancel/order); hold + tap/drag sends Right-Mouse
+ *  - Bottom-Left: 360-degree analog Compass Camera Pad with quadratic curve,
+ *    +18dp invisible hit-slop padding, and zero interference with simultaneous
+ *    right-hand settler dotted-line drags / lasso selection.
+ *  - Bottom-Right: 2x2 Frontier wooden plaques with bespoke vector icons:
+ *      - HERO  (Sheriff Star)     : Snap camera to & select Hero (F1)
+ *      - ROT   (Rotate Arrow)     : Rotate 3D building blueprint (R)
+ *      - SHIFT (Multi-Select +)   : Tap to arm / hold for Shift+Click multi-select
+ *      - ORDER (Waypoint Flag)    : Tap to arm -> next map tap orders settler(s) there
+ *                                   via Right-Click (csCmdOnRightClick), or hold for rapid orders
  *
- * Shown STRICTLY during active PlayGui gameplay (never on Sandlot splash, loading screens,
+ * Shown STRICTLY during active PlayGui gameplay (never on intro splash, loading screens,
  * 3D Main Menu, Sandbox map picker, modal dialogs, or pause menu).
  */
 class WwTouchControlsOverlay(
     context: Context,
     private val onCameraPadVec: (Int, Int) -> Unit,
     private val onShiftModeChanged: (armed: Boolean, held: Boolean) -> Unit,
-    private val onRightClickTap: () -> Unit,
-    private val onRightClickHoldChanged: (Boolean) -> Unit,
+    private val onOrderModeChanged: (armed: Boolean, held: Boolean) -> Unit,
     private val onRotateTap: () -> Unit,
     private val onHeroTap: () -> Unit
 ) : FrameLayout(context) {
@@ -46,10 +93,10 @@ class WwTouchControlsOverlay(
     private var aspectFill = false
     private val cameraPad: CompassPadView
     private val rightGrid: LinearLayout
-    private val btnHero: WesternActionButton
-    private val btnRotate: WesternActionButton
-    private val btnShift: ToggleActionButton
-    private val btnRightClick: WesternActionButton
+    private val btnHero: IconActionButton
+    private val btnRotate: IconActionButton
+    private val btnShift: ToggleIconButton
+    private val btnOrder: ToggleIconButton
 
     private fun dp(v: Float): Float =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics)
@@ -62,56 +109,73 @@ class WwTouchControlsOverlay(
         isMotionEventSplittingEnabled = true
         visibility = View.GONE
 
-        cameraPad = CompassPadView(context) { dx, dy -> onCameraPadVec(dx, dy) }
-        addView(cameraPad, LayoutParams(dpInt(104f), dpInt(104f), Gravity.START or Gravity.BOTTOM))
+        // Extra +18dp invisible hit-slop around the visual compass dial so left thumb
+        // never misses while tracking a settler's dotted order line with the right hand.
+        val padHitSlop = dpInt(18f)
+        cameraPad = CompassPadView(context, padHitSlop) { dx, dy -> onCameraPadVec(dx, dy) }
+        addView(
+            cameraPad,
+            LayoutParams(dpInt(104f) + padHitSlop * 2, dpInt(104f) + padHitSlop * 2, Gravity.START or Gravity.BOTTOM)
+        )
 
         rightGrid = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             isMotionEventSplittingEnabled = true
+            clipChildren = false
+            clipToPadding = false
         }
 
         val topRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             isMotionEventSplittingEnabled = true
+            clipChildren = false
+            clipToPadding = false
         }
         val botRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             isMotionEventSplittingEnabled = true
+            clipChildren = false
+            clipToPadding = false
         }
 
-        btnHero = WesternActionButton(
+        btnHero = IconActionButton(
             context = context,
+            iconKind = IconKind.HERO,
             label = "HERO",
-            onHoldChanged = { },
+            desc = "Locate Hero (F1)",
             onQuickTap = { onHeroTap() }
         )
-        btnRotate = WesternActionButton(
+        btnRotate = IconActionButton(
             context = context,
+            iconKind = IconKind.ROTATE,
             label = "ROT",
-            onHoldChanged = { },
+            desc = "Rotate Building (R)",
             onQuickTap = { onRotateTap() }
         )
-        btnShift = ToggleActionButton(
+        btnShift = ToggleIconButton(
             context = context,
+            iconKind = IconKind.SHIFT,
             label = "SHIFT",
+            desc = "Multi-select (Shift+Click)",
             onModeChanged = { armed, held -> onShiftModeChanged(armed, held) }
         )
-        btnRightClick = WesternActionButton(
+        btnOrder = ToggleIconButton(
             context = context,
-            label = "R-CLK",
-            onHoldChanged = { held -> onRightClickHoldChanged(held) },
-            onQuickTap = { onRightClickTap() }
+            iconKind = IconKind.ORDER,
+            label = "ORDER",
+            desc = "Order selected unit(s) to tapped location (Right-Click)",
+            onModeChanged = { armed, held -> onOrderModeChanged(armed, held) }
         )
 
-        val btnSz = dpInt(52f)
+        val btnSz = dpInt(56f)
         val gap = dpInt(8f)
         topRow.addView(btnHero, LinearLayout.LayoutParams(btnSz, btnSz).apply { marginEnd = gap })
         topRow.addView(btnRotate, LinearLayout.LayoutParams(btnSz, btnSz))
         botRow.addView(btnShift, LinearLayout.LayoutParams(btnSz, btnSz).apply { marginEnd = gap })
-        botRow.addView(btnRightClick, LinearLayout.LayoutParams(btnSz, btnSz))
+        botRow.addView(btnOrder, LinearLayout.LayoutParams(btnSz, btnSz))
 
         rightGrid.addView(topRow, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -123,6 +187,8 @@ class WwTouchControlsOverlay(
             rightGrid,
             LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.END or Gravity.BOTTOM)
         )
+        clipChildren = false
+        clipToPadding = false
     }
 
     fun updateLayoutForAspect(fill: Boolean) {
@@ -134,12 +200,16 @@ class WwTouchControlsOverlay(
         btnShift.disarmIfOneShot()
     }
 
+    fun disarmOrderIfOneShot() {
+        btnOrder.disarmIfOneShot()
+    }
+
     fun resetAll() {
         cameraPad.reset()
         btnHero.reset()
         btnRotate.reset()
         btnShift.reset()
-        btnRightClick.reset()
+        btnOrder.reset()
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -154,37 +224,38 @@ class WwTouchControlsOverlay(
         val sideMarginPx = if (aspectFill) 0f else (vw - gameW) * 0.5f
         val inPillarbox = !aspectFill && sideMarginPx >= dp(104f)
 
-        val padSizePx = if (inPillarbox) {
-            min(dp(112f), sideMarginPx - dp(12f)).toInt().coerceAtLeast(dpInt(84f))
+        val visualPadPx = if (inPillarbox) {
+            min(dp(112f), sideMarginPx - dp(12f)).toInt().coerceAtLeast(dpInt(86f))
         } else {
-            dpInt(92f)
+            dpInt(94f)
         }
+        val hitSlop = cameraPad.hitSlopPx
         val btnSizePx = if (inPillarbox) {
-            min(dp(54f), (sideMarginPx - dp(18f)) * 0.5f).toInt().coerceAtLeast(dpInt(44f))
+            min(dp(58f), (sideMarginPx - dp(16f)) * 0.5f).toInt().coerceAtLeast(dpInt(48f))
         } else {
-            dpInt(48f)
+            dpInt(52f)
         }
-        val idleAlpha = if (inPillarbox) 0.90f else 0.70f
+        val idleAlpha = if (inPillarbox) 0.94f else 0.78f
 
         val padLp = cameraPad.layoutParams as LayoutParams
-        padLp.width = padSizePx
-        padLp.height = padSizePx
+        padLp.width = visualPadPx + hitSlop * 2
+        padLp.height = visualPadPx + hitSlop * 2
         val rightLp = rightGrid.layoutParams as LayoutParams
 
         if (inPillarbox) {
-            val leftCenter = ((sideMarginPx - padSizePx) * 0.5f).toInt().coerceAtLeast(dpInt(8f))
+            val leftCenter = ((sideMarginPx - visualPadPx) * 0.5f).toInt().coerceAtLeast(dpInt(6f))
             val gridW = btnSizePx * 2 + dpInt(8f)
             val rightCenter = ((sideMarginPx - gridW) * 0.5f).toInt().coerceAtLeast(dpInt(6f))
             val hudBaseMargin = dpInt(20f)
-            padLp.marginStart = leftCenter
-            padLp.bottomMargin = hudBaseMargin
+            padLp.marginStart = (leftCenter - hitSlop).coerceAtLeast(0)
+            padLp.bottomMargin = (hudBaseMargin - hitSlop).coerceAtLeast(0)
             rightLp.marginEnd = rightCenter
             rightLp.bottomMargin = hudBaseMargin
         } else {
             // Sit cleanly above Westward II's bottom wooden HUD bar
             val aboveHudMargin = (vh * 0.28f).toInt().coerceAtLeast(dpInt(104f))
-            padLp.marginStart = dpInt(14f)
-            padLp.bottomMargin = aboveHudMargin
+            padLp.marginStart = (dpInt(14f) - hitSlop).coerceAtLeast(0)
+            padLp.bottomMargin = (aboveHudMargin - hitSlop).coerceAtLeast(0)
             rightLp.marginEnd = dpInt(14f)
             rightLp.bottomMargin = aboveHudMargin
         }
@@ -193,7 +264,7 @@ class WwTouchControlsOverlay(
         cameraPad.idleAlpha = idleAlpha
         cameraPad.alpha = idleAlpha
 
-        val btns = listOf(btnHero, btnRotate, btnShift, btnRightClick)
+        val btns = listOf(btnHero, btnRotate, btnShift, btnOrder)
         for (b in btns) {
             (b.layoutParams as LinearLayout.LayoutParams).apply {
                 width = btnSizePx
@@ -202,19 +273,27 @@ class WwTouchControlsOverlay(
         }
         btnHero.idleAlpha = idleAlpha; btnHero.alpha = idleAlpha
         btnRotate.idleAlpha = idleAlpha; btnRotate.alpha = idleAlpha
-        btnRightClick.idleAlpha = idleAlpha; btnRightClick.alpha = idleAlpha
         btnShift.idleAlpha = idleAlpha; btnShift.refreshAlpha()
+        btnOrder.idleAlpha = idleAlpha; btnOrder.refreshAlpha()
 
         rightGrid.layoutParams = rightLp
         requestLayout()
     }
 
+    private enum class IconKind { HERO, ROTATE, SHIFT, ORDER }
+
+    /**
+     * Frontier-wood & brass 360-degree analog compass camera pad.
+     * Uses a quadratic response curve (mag^2) + 0.18 deadzone for silky precision,
+     * plus invisible hit-slop padding so multi-touch drags never drop on edge misses.
+     */
     private class CompassPadView(
         context: Context,
+        val hitSlopPx: Int,
         private val onVecChanged: (Int, Int) -> Unit
     ) : View(context) {
 
-        var idleAlpha: Float = 0.85f
+        var idleAlpha: Float = 0.90f
         private var activePtrId = MotionEvent.INVALID_POINTER_ID
         private var knobNx = 0f
         private var knobNy = 0f
@@ -222,38 +301,49 @@ class WwTouchControlsOverlay(
         private var lastDy = 0
         private var litMask = 0
 
-        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#CC2F1B0D")
-            style = Paint.Style.FILL
+        private val d = resources.displayMetrics.density
+        private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = WwUiTokens.shadowSoft; style = Paint.Style.FILL
         }
-        private val innerRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#55C89B54")
-            style = Paint.Style.STROKE
-            strokeWidth = 2f
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = WwUiTokens.surfaceBase; style = Paint.Style.FILL
+        }
+        private val innerTrackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#44C89B54"); style = Paint.Style.STROKE; strokeWidth = 1.5f * d
         }
         private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#E6C89B54")
-            style = Paint.Style.STROKE
-            strokeWidth = 4f
+            color = WwUiTokens.borderStructure; style = Paint.Style.STROKE; strokeWidth = 2.2f * d
         }
-        private val arrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#B8F7E9CE")
-            style = Paint.Style.FILL
+        private val activeRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = WwUiTokens.accentBorder; style = Paint.Style.STROKE; strokeWidth = 2.4f * d
+        }
+        private val bevelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = WwUiTokens.borderBevel; style = Paint.Style.STROKE; strokeWidth = 1.2f * d
+        }
+        private val vectorLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = WwUiTokens.accentGlow; style = Paint.Style.STROKE
+            strokeWidth = 3f * d; strokeCap = Paint.Cap.ROUND
+        }
+        private val arrowIdlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = WwUiTokens.inkMuted; style = Paint.Style.FILL
         }
         private val arrowActivePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#FFFFD670")
-            style = Paint.Style.FILL
+            color = WwUiTokens.accentBorder; style = Paint.Style.FILL
         }
-        private val knobFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#EE6E4322")
-            style = Paint.Style.FILL
+        private val puckFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = WwUiTokens.puckFill; style = Paint.Style.FILL
         }
-        private val knobRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#FFF0C97A")
-            style = Paint.Style.STROKE
-            strokeWidth = 3.5f
+        private val puckRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = WwUiTokens.puckRim; style = Paint.Style.STROKE; strokeWidth = 2.2f * d
+        }
+        private val puckDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = WwUiTokens.inkPrimary; style = Paint.Style.FILL
         }
         private val arrowPath = Path()
+
+        init {
+            contentDescription = "Analog 360-degree camera pan pad"
+        }
 
         fun reset() {
             activePtrId = MotionEvent.INVALID_POINTER_ID
@@ -298,7 +388,8 @@ class WwTouchControlsOverlay(
         private fun updateFromPoint(x: Float, y: Float) {
             val cx = width * 0.5f
             val cy = height * 0.5f
-            val maxR = min(cx, cy) * 0.62f
+            val visR = (min(cx, cy) - hitSlopPx).coerceAtLeast(24f)
+            val maxR = visR * 0.64f
             if (maxR <= 1f) return
             val dx = x - cx
             val dy = y - cy
@@ -308,15 +399,17 @@ class WwTouchControlsOverlay(
             knobNx = if (dist > 0.5f) ((cos(ang) * clamped) / maxR).toFloat() else 0f
             knobNy = if (dist > 0.5f) ((sin(ang) * clamped) / maxR).toFloat() else 0f
 
-            val dead = 0.16f
+            val dead = 0.18f
             val norm = (clamped / maxR).coerceIn(0f, 1f)
             var outDx = 0
             var outDy = 0
             var mask = 0
             if (norm > dead) {
-                val mag = ((norm - dead) / (1f - dead)).coerceIn(0f, 1f)
-                outDx = (cos(ang) * mag * 1000.0).roundToInt().coerceIn(-1000, 1000)
-                outDy = (sin(ang) * mag * 1000.0).roundToInt().coerceIn(-1000, 1000)
+                val lin = ((norm - dead) / (1f - dead)).coerceIn(0f, 1f)
+                // Quadratic response curve: ultra-fine precision near center, smooth full speed at rim
+                val curved = lin * lin
+                outDx = (cos(ang) * curved * 1000.0).roundToInt().coerceIn(-1000, 1000)
+                outDy = (sin(ang) * curved * 1000.0).roundToInt().coerceIn(-1000, 1000)
                 val deg = Math.toDegrees(ang)
                 if (deg > -157.5 && deg < -22.5) mask = mask or 4
                 if (deg > 22.5 && deg < 157.5)   mask = mask or 8
@@ -335,63 +428,205 @@ class WwTouchControlsOverlay(
         override fun onDraw(canvas: Canvas) {
             val cx = width * 0.5f
             val cy = height * 0.5f
-            val r = min(cx, cy) - 4f
-            if (r <= 4f) return
+            val r = (min(cx, cy) - hitSlopPx - 2f * d).coerceAtLeast(16f)
+            val active = activePtrId != MotionEvent.INVALID_POINTER_ID
 
+            // Soft elevation shadow & walnut leather dial
+            canvas.drawCircle(cx, cy + 2.5f * d, r + 1.5f * d, shadowPaint)
             canvas.drawCircle(cx, cy, r, bgPaint)
-            canvas.drawCircle(cx, cy, r * 0.62f, innerRingPaint)
-            canvas.drawCircle(cx, cy, r, borderPaint)
+            canvas.drawCircle(cx, cy, r * 0.62f, innerTrackPaint)
+            canvas.drawCircle(cx, cy, r - 2.2f * d, bevelPaint)
+            canvas.drawCircle(cx, cy, r, if (active) activeRimPaint else borderPaint)
 
-            val ar = r * 0.78f
-            val ah = r * 0.15f
-            drawTri(canvas, cx, cy - ar, 0f, -ah, ah * 0.75f, (litMask and 4) != 0)
-            drawTri(canvas, cx, cy + ar, 0f,  ah, ah * 0.75f, (litMask and 8) != 0)
-            drawTri(canvas, cx - ar, cy, -ah, 0f, ah * 0.75f, (litMask and 1) != 0)
-            drawTri(canvas, cx + ar, cy,  ah, 0f, ah * 0.75f, (litMask and 2) != 0)
+            // Cardinal brass chevrons
+            val ar = r * 0.77f
+            val ah = r * 0.145f
+            drawTri(canvas, cx, cy - ar, 0f, -ah, ah * 0.72f, (litMask and 4) != 0)
+            drawTri(canvas, cx, cy + ar, 0f,  ah, ah * 0.72f, (litMask and 8) != 0)
+            drawTri(canvas, cx - ar, cy, -ah, 0f, ah * 0.72f, (litMask and 1) != 0)
+            drawTri(canvas, cx + ar, cy,  ah, 0f, ah * 0.72f, (litMask and 2) != 0)
 
             val kx = cx + knobNx * (r * 0.42f)
             val ky = cy + knobNy * (r * 0.42f)
+            if (active && hypot((kx - cx).toDouble(), (ky - cy).toDouble()) > 3f) {
+                canvas.drawLine(cx, cy, kx, ky, vectorLinePaint)
+            }
+
             val kr = r * 0.28f
-            canvas.drawCircle(kx, ky, kr, knobFillPaint)
-            canvas.drawCircle(kx, ky, kr, knobRimPaint)
+            canvas.drawCircle(kx, ky + 1.5f * d, kr, shadowPaint)
+            canvas.drawCircle(kx, ky, kr, puckFillPaint)
+            canvas.drawCircle(kx, ky, kr, if (active) activeRimPaint else puckRimPaint)
+            canvas.drawCircle(kx, ky, kr * 0.22f, puckDotPaint)
         }
 
         private fun drawTri(canvas: Canvas, px: Float, py: Float, vx: Float, vy: Float, halfW: Float, active: Boolean) {
             arrowPath.reset()
             arrowPath.moveTo(px + vx, py + vy)
-            arrowPath.lineTo(px - vy * 0.5f - vx * 0.35f + (if (vy != 0f) -halfW else 0f),
-                             py + vx * 0.5f - vy * 0.35f + (if (vx != 0f) -halfW else 0f))
-            arrowPath.lineTo(px + vy * 0.5f - vx * 0.35f + (if (vy != 0f) halfW else 0f),
-                             py - vx * 0.5f - vy * 0.35f + (if (vx != 0f) halfW else 0f))
+            arrowPath.lineTo(
+                px - vy * 0.5f - vx * 0.35f + (if (vy != 0f) -halfW else 0f),
+                py + vx * 0.5f - vy * 0.35f + (if (vx != 0f) -halfW else 0f)
+            )
+            arrowPath.lineTo(
+                px + vy * 0.5f - vx * 0.35f + (if (vy != 0f) halfW else 0f),
+                py - vx * 0.5f - vy * 0.35f + (if (vx != 0f) halfW else 0f)
+            )
             arrowPath.close()
-            canvas.drawPath(arrowPath, if (active) arrowActivePaint else arrowPaint)
+            canvas.drawPath(arrowPath, if (active) arrowActivePaint else arrowIdlePaint)
         }
     }
 
-    private class ToggleActionButton(
+    /** Shared vector icon drawer (2.2dp rounded strokes; outline idle -> filled active). */
+    private object VectorIcons {
+        private val path = Path()
+        private val arcRect = RectF()
+
+        fun draw(
+            canvas: Canvas,
+            kind: IconKind,
+            cx: Float,
+            cy: Float,
+            size: Float,
+            ink: Int,
+            filled: Boolean,
+            density: Float,
+            strokePaint: Paint,
+            fillPaint: Paint
+        ) {
+            strokePaint.color = ink
+            strokePaint.strokeWidth = 2.0f * density
+            fillPaint.color = ink
+
+            val r = size * 0.5f
+            when (kind) {
+                IconKind.ORDER -> {
+                    // Waypoint flag planted on target dot (optically centered)
+                    val poleX = cx - r * 0.42f
+                    val topY = cy - r * 0.72f
+                    val botY = cy + r * 0.68f
+                    canvas.drawLine(poleX, topY, poleX, botY, strokePaint)
+                    // Pennant flag
+                    path.reset()
+                    path.moveTo(poleX, topY)
+                    path.lineTo(cx + r * 0.68f, topY + r * 0.34f)
+                    path.lineTo(poleX, topY + r * 0.76f)
+                    path.close()
+                    if (filled) {
+                        canvas.drawPath(path, fillPaint)
+                    } else {
+                        canvas.drawPath(path, strokePaint)
+                    }
+                    // Ground target arc at pole base
+                    arcRect.set(cx - r * 0.68f, botY - r * 0.24f, cx + r * 0.52f, botY + r * 0.32f)
+                    canvas.drawArc(arcRect, 15f, 150f, false, strokePaint)
+                }
+
+                IconKind.SHIFT -> {
+                    // Layered multi-select squares + plus mark
+                    val s = r * 0.92f
+                    val back = RectF(cx - s * 0.78f, cy - s * 0.78f, cx + s * 0.22f, cy + s * 0.22f)
+                    val front = RectF(cx - s * 0.22f, cy - s * 0.22f, cx + s * 0.78f, cy + s * 0.78f)
+                    val cr = 2.5f * density
+                    if (filled) {
+                        canvas.drawRoundRect(back, cr, cr, strokePaint)
+                        canvas.drawRoundRect(front, cr, cr, fillPaint)
+                    } else {
+                        canvas.drawRoundRect(back, cr, cr, strokePaint)
+                        canvas.drawRoundRect(front, cr, cr, strokePaint)
+                    }
+                    // Tiny '+' inside front square when idle (or bright dot when filled)
+                    val pcx = front.centerX()
+                    val pcy = front.centerY()
+                    val arm = s * 0.24f
+                    if (!filled) {
+                        canvas.drawLine(pcx - arm, pcy, pcx + arm, pcy, strokePaint)
+                        canvas.drawLine(pcx, pcy - arm, pcx, pcy + arm, strokePaint)
+                    }
+                }
+
+                IconKind.ROTATE -> {
+                    // 265-degree clockwise circular arrow (optically nudged slightly left for arrowhead balance)
+                    val ox = cx - 0.5f * density
+                    val rr = r * 0.74f
+                    arcRect.set(ox - rr, cy - rr, ox + rr, cy + rr)
+                    canvas.drawArc(arcRect, -70f, 265f, false, strokePaint)
+                    // Arrowhead at -70 deg pointing clockwise
+                    val tipAng = Math.toRadians(-62.0)
+                    val tipX = ox + (cos(tipAng) * rr).toFloat()
+                    val tipY = cy + (sin(tipAng) * rr).toFloat()
+                    val head = r * 0.36f
+                    path.reset()
+                    path.moveTo(tipX + head * 0.25f, tipY + head * 0.15f)
+                    path.lineTo(tipX - head * 0.85f, tipY - head * 0.35f)
+                    path.lineTo(tipX - head * 0.25f, tipY + head * 0.80f)
+                    path.close()
+                    canvas.drawPath(path, fillPaint)
+                }
+
+                IconKind.HERO -> {
+                    // 5-point Western Sheriff Star
+                    val outer = r * 0.88f
+                    val inner = r * 0.40f
+                    path.reset()
+                    for (i in 0 until 10) {
+                        val a = -PI / 2.0 + i * PI / 5.0
+                        val rad = if (i % 2 == 0) outer else inner
+                        val px = cx + (cos(a) * rad).toFloat()
+                        val py = cy + (sin(a) * rad).toFloat()
+                        if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                    }
+                    path.close()
+                    if (filled) {
+                        canvas.drawPath(path, fillPaint)
+                    } else {
+                        canvas.drawPath(path, strokePaint)
+                    }
+                }
+            }
+        }
+    }
+
+    private class ToggleIconButton(
         context: Context,
+        private val iconKind: IconKind,
         private val label: String,
+        desc: String,
         private val onModeChanged: (armed: Boolean, held: Boolean) -> Unit
     ) : View(context) {
 
-        var idleAlpha: Float = 0.85f
+        var idleAlpha: Float = 0.90f
         private var armed = false
         private var held = false
         private var downMs = 0L
 
-        private val rect = RectF()
-        private val fillIdle = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#CC3B2311") }
-        private val fillArmed = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#EE9B6821") }
+        private val d = resources.displayMetrics.density
+        private val outerRect = RectF()
+        private val innerRect = RectF()
+        private val shadowRect = RectF()
+        private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = WwUiTokens.shadowSoft }
+        private val fillIdle = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = WwUiTokens.surfaceElevated }
+        private val fillArmed = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = WwUiTokens.accentFill }
         private val borderIdle = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#E6C89B54"); style = Paint.Style.STROKE; strokeWidth = 3f
+            color = WwUiTokens.borderStructure; style = Paint.Style.STROKE; strokeWidth = 2.0f * d
         }
         private val borderArmed = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#FFFFE082"); style = Paint.Style.STROKE; strokeWidth = 4f
+            color = WwUiTokens.accentBorder; style = Paint.Style.STROKE; strokeWidth = 2.4f * d
         }
-        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#FFF7E9CE")
-            textAlign = Paint.Align.CENTER
-            isFakeBoldText = true
+        private val bevelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = WwUiTokens.borderBevel; style = Paint.Style.STROKE; strokeWidth = 1.0f * d
+        }
+        private val iconStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
+        }
+        private val iconFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textAlign = Paint.Align.CENTER; isFakeBoldText = true
+        }
+        private val pipPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = WwUiTokens.inkArmed; style = Paint.Style.FILL
+        }
+
+        init {
+            contentDescription = desc
         }
 
         fun refreshAlpha() {
@@ -410,6 +645,7 @@ class WwTouchControlsOverlay(
         fun reset() {
             armed = false
             held = false
+            animatePressScale(false)
             onModeChanged(false, false)
             refreshAlpha()
             invalidate()
@@ -420,6 +656,7 @@ class WwTouchControlsOverlay(
                 MotionEvent.ACTION_DOWN -> {
                     downMs = ev.eventTime
                     held = true
+                    animatePressScale(true)
                     onModeChanged(armed, true)
                     refreshAlpha()
                     invalidate()
@@ -428,6 +665,7 @@ class WwTouchControlsOverlay(
                 MotionEvent.ACTION_UP -> {
                     val dt = ev.eventTime - downMs
                     held = false
+                    animatePressScale(false)
                     if (dt < 260L) {
                         armed = !armed
                     }
@@ -438,6 +676,7 @@ class WwTouchControlsOverlay(
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     held = false
+                    animatePressScale(false)
                     onModeChanged(armed, false)
                     refreshAlpha()
                     invalidate()
@@ -451,44 +690,90 @@ class WwTouchControlsOverlay(
             val w = width.toFloat()
             val h = height.toFloat()
             if (w <= 4f || h <= 4f) return
-            rect.set(3f, 3f, w - 3f, h - 3f)
+            val pad = 2.5f * d
+            val outerR = 14f * d
+            val inset = 3f * d
+            val innerR = (outerR - inset).coerceAtLeast(4f)
             val lit = armed || held
-            canvas.drawRoundRect(rect, 14f, 14f, if (lit) fillArmed else fillIdle)
-            canvas.drawRoundRect(rect, 14f, 14f, if (lit) borderArmed else borderIdle)
-            textPaint.textSize = h * 0.24f
-            val ty = h * 0.5f - (textPaint.descent() + textPaint.ascent()) * 0.5f
-            canvas.drawText(label, w * 0.5f, ty, textPaint)
+
+            shadowRect.set(pad, pad + 2f * d, w - pad, h - pad + 2f * d)
+            canvas.drawRoundRect(shadowRect, outerR, outerR, shadowPaint)
+
+            outerRect.set(pad, pad, w - pad, h - pad)
+            canvas.drawRoundRect(outerRect, outerR, outerR, if (lit) fillArmed else fillIdle)
+            innerRect.set(pad + inset, pad + inset, w - pad - inset, h - pad - inset)
+            if (!lit) canvas.drawRoundRect(innerRect, innerR, innerR, bevelPaint)
+            canvas.drawRoundRect(outerRect, outerR, outerR, if (lit) borderArmed else borderIdle)
+
+            val ink = if (lit) WwUiTokens.inkArmed else WwUiTokens.inkPrimary
+            VectorIcons.draw(
+                canvas = canvas,
+                kind = iconKind,
+                cx = w * 0.5f,
+                cy = h * 0.39f,
+                size = h * 0.38f,
+                ink = ink,
+                filled = lit,
+                density = d,
+                strokePaint = iconStroke,
+                fillPaint = iconFill
+            )
+
+            // Active armed status pip (top-right corner) so state is never color-only
+            if (lit) {
+                canvas.drawCircle(w - pad - 7.5f * d, pad + 7.5f * d, 2.5f * d, pipPaint)
+            }
+
+            labelPaint.color = ink
+            labelPaint.textSize = (h * 0.175f).coerceAtLeast(9f * d)
+            val ty = h * 0.79f - (labelPaint.descent() + labelPaint.ascent()) * 0.5f
+            canvas.drawText(label, w * 0.5f, ty, labelPaint)
         }
     }
 
-    private class WesternActionButton(
+    private class IconActionButton(
         context: Context,
+        private val iconKind: IconKind,
         private val label: String,
-        private val onHoldChanged: (Boolean) -> Unit,
+        desc: String,
         private val onQuickTap: () -> Unit
     ) : View(context) {
 
-        var idleAlpha: Float = 0.85f
+        var idleAlpha: Float = 0.90f
         private var pressed = false
         private var downMs = 0L
 
-        private val rect = RectF()
-        private val fillIdle = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#CC3B2311") }
-        private val fillPressed = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#EE7D4F24") }
-        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#E6C89B54"); style = Paint.Style.STROKE; strokeWidth = 3f
+        private val d = resources.displayMetrics.density
+        private val outerRect = RectF()
+        private val innerRect = RectF()
+        private val shadowRect = RectF()
+        private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = WwUiTokens.shadowSoft }
+        private val fillIdle = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = WwUiTokens.surfaceElevated }
+        private val fillPressed = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = WwUiTokens.surfacePressed }
+        private val borderIdle = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = WwUiTokens.borderStructure; style = Paint.Style.STROKE; strokeWidth = 2.0f * d
         }
-        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#FFF7E9CE")
-            textAlign = Paint.Align.CENTER
-            isFakeBoldText = true
+        private val borderPressed = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = WwUiTokens.accentBorder; style = Paint.Style.STROKE; strokeWidth = 2.2f * d
+        }
+        private val bevelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = WwUiTokens.borderBevel; style = Paint.Style.STROKE; strokeWidth = 1.0f * d
+        }
+        private val iconStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
+        }
+        private val iconFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = WwUiTokens.inkPrimary; textAlign = Paint.Align.CENTER; isFakeBoldText = true
+        }
+
+        init {
+            contentDescription = desc
         }
 
         fun reset() {
-            if (pressed) {
-                pressed = false
-                onHoldChanged(false)
-            }
+            pressed = false
+            animatePressScale(false)
             alpha = idleAlpha
             invalidate()
         }
@@ -499,7 +784,7 @@ class WwTouchControlsOverlay(
                     pressed = true
                     downMs = ev.eventTime
                     alpha = 1.0f
-                    onHoldChanged(true)
+                    animatePressScale(true)
                     invalidate()
                     return true
                 }
@@ -507,8 +792,8 @@ class WwTouchControlsOverlay(
                     val dt = ev.eventTime - downMs
                     pressed = false
                     alpha = idleAlpha
-                    onHoldChanged(false)
-                    if (dt < 260L) onQuickTap()
+                    animatePressScale(false)
+                    if (dt < 300L) onQuickTap()
                     invalidate()
                     return true
                 }
@@ -524,12 +809,38 @@ class WwTouchControlsOverlay(
             val w = width.toFloat()
             val h = height.toFloat()
             if (w <= 4f || h <= 4f) return
-            rect.set(3f, 3f, w - 3f, h - 3f)
-            canvas.drawRoundRect(rect, 14f, 14f, if (pressed) fillPressed else fillIdle)
-            canvas.drawRoundRect(rect, 14f, 14f, borderPaint)
-            textPaint.textSize = h * 0.24f
-            val ty = h * 0.5f - (textPaint.descent() + textPaint.ascent()) * 0.5f
-            canvas.drawText(label, w * 0.5f, ty, textPaint)
+            val pad = 2.5f * d
+            val outerR = 14f * d
+            val inset = 3f * d
+            val innerR = (outerR - inset).coerceAtLeast(4f)
+
+            shadowRect.set(pad, pad + 2f * d, w - pad, h - pad + 2f * d)
+            canvas.drawRoundRect(shadowRect, outerR, outerR, shadowPaint)
+
+            outerRect.set(pad, pad, w - pad, h - pad)
+            canvas.drawRoundRect(outerRect, outerR, outerR, if (pressed) fillPressed else fillIdle)
+            innerRect.set(pad + inset, pad + inset, w - pad - inset, h - pad - inset)
+            canvas.drawRoundRect(innerRect, innerR, innerR, bevelPaint)
+            canvas.drawRoundRect(outerRect, outerR, outerR, if (pressed) borderPressed else borderIdle)
+
+            val ink = if (pressed) WwUiTokens.accentBorder else WwUiTokens.inkPrimary
+            VectorIcons.draw(
+                canvas = canvas,
+                kind = iconKind,
+                cx = w * 0.5f,
+                cy = h * 0.39f,
+                size = h * 0.38f,
+                ink = ink,
+                filled = pressed,
+                density = d,
+                strokePaint = iconStroke,
+                fillPaint = iconFill
+            )
+
+            labelPaint.color = ink
+            labelPaint.textSize = (h * 0.175f).coerceAtLeast(9f * d)
+            val ty = h * 0.79f - (labelPaint.descent() + labelPaint.ascent()) * 0.5f
+            canvas.drawText(label, w * 0.5f, ty, labelPaint)
         }
     }
 }

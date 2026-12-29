@@ -64,7 +64,7 @@ target_include_directories(ww2_lifted PUBLIC
 target_compile_options(ww2_lifted PRIVATE ${WW_COMMON_CFLAGS})
 
 add_library(ww2_core INTERFACE)
-target_link_libraries(ww2_core INTERFACE ww2_lifted ww2_runtime)
+target_link_libraries(ww2_core INTERFACE ww2_lifted ww2_runtime ww2_lifted)
 
 option(WW_BUILD_ANDROID_APK "Build Android JNI shared library" OFF)
 

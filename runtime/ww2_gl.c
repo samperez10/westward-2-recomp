@@ -198,6 +198,8 @@ void ww2_gl_shutdown(WWProcess* p) {
     }
 #endif
     g_ready = false;
+    g_gl_w = WW2_GL_W;
+    g_gl_h = WW2_GL_H;
     g_string_count = 0;
     g_ext_str_va = 0;
 }

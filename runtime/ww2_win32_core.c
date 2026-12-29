@@ -480,6 +480,12 @@ bool ww_process_init(WWProcess* p, uint8_t* arena, const char* assets_dir,
     p->mouse_y = WW_SCREEN_H / 2;
     p->cursor_visible = true;
     p->btn_down_paced_frame = UINT64_MAX;
+    ww2_hooks_reset();
+    g_ww2_last_va = 0u;
+    g_ww2_last_dll = NULL;
+    g_ww2_last_sym = NULL;
+    g_ww2_import_ring_pos = 0u;
+    g_ww2_import_count = 0u;
 
     // Commit stack, TEB, heap arena
     if (!protect_rw(arena, WW_STACK_BASE, WW_STACK_SIZE)) return false;
@@ -1653,6 +1659,7 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             uint32_t flags = arg_u32(c, 4);
             // Pace instant touch taps (MOVE+DOWN+UP) across consecutive Torque frames
             if (p->btn_down_paced_frame == p->frame_count) {
+                ww2_hooks_apply_camera_pad(p);
                 ret_stdcall(c, 5, 0u);
                 return true;
             }
@@ -1672,6 +1679,8 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
                 }
                 ret_stdcall(c, 5, 1u);
             } else {
+                // Re-apply analog camera pad right after WM_MOUSEMOVE drains (before MoveList::collectMove)
+                ww2_hooks_apply_camera_pad(p);
                 ret_stdcall(c, 5, 0u);
             }
             return true;

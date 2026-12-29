@@ -204,18 +204,29 @@ static void test_hooks_gate(WWProcess* p) {
     ww2_hooks_tick(p);
     CHECK((ww_get_ui_state(p) & WW_STATE_IN_GAME) == 0u, "Pause menu modal must hide touch controls");
 
-    // Case 4: PlayGui + analog compass pad -> writes MoveManager floats
+    // Case 4: PlayGui + damped analog compass pad -> smoothly ramps to 0.45x default speed
     mem_wr32(p->cpu.mem, canvas_va + 0x38u, 1u);
     ww_set_camera_pad_vec(p, 500, -1000);
-    ww2_hooks_tick(p);
-    CHECK(fabsf(mem_rd_f32(p->cpu.mem, 0x008ec3d8u) - 1.0f) < 1e-4f, "Analog pad Y=-1000 -> mvForwardAction=1.0");
-    CHECK(fabsf(mem_rd_f32(p->cpu.mem, 0x008ec3ecu) - 0.5f) < 1e-4f, "Analog pad X=+500 -> mvRightAction=0.5");
+    for (int f = 1; f <= 30; f++) {
+        p->frame_count = (uint64_t)f;
+        ww2_hooks_tick(p);
+    }
+    CHECK(fabsf(mem_rd_f32(p->cpu.mem, 0x008ec3d8u) - 0.45f) < 0.01f, "Analog pad Y=-1000 -> mvForwardAction=0.45");
+    CHECK(fabsf(mem_rd_f32(p->cpu.mem, 0x008ec3ecu) - 0.225f) < 0.01f, "Analog pad X=+500 -> mvRightAction=0.225");
 
-    // Release pad -> zeroes floats
+    // Simulate Torque handleCameraMove() zeroing MoveManager on WM_MOUSEMOVE -> apply_camera_pad restores it!
+    mem_wr_f32(p->cpu.mem, 0x008ec3d8u, 0.0f);
+    ww2_hooks_apply_camera_pad(p);
+    CHECK(fabsf(mem_rd_f32(p->cpu.mem, 0x008ec3d8u) - 0.45f) < 0.01f, "apply_camera_pad restores mvForwardAction after WM_MOUSEMOVE");
+
+    // Release pad -> smoothly damps back to zero
     ww_set_camera_pad_vec(p, 0, 0);
-    ww2_hooks_tick(p);
+    for (int f = 31; f <= 60; f++) {
+        p->frame_count = (uint64_t)f;
+        ww2_hooks_tick(p);
+    }
     CHECK(mem_rd_f32(p->cpu.mem, 0x008ec3d8u) == 0.0f && mem_rd_f32(p->cpu.mem, 0x008ec3ecu) == 0.0f,
-          "Releasing analog pad zeroes MoveManager floats");
+          "Releasing analog pad damps MoveManager floats to zero");
 }
 
 int main(void) {

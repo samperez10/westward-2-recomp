@@ -267,6 +267,7 @@ typedef struct {
     atomic_int ime_inset_px;
     atomic_int cam_pad_dx;
     atomic_int cam_pad_dy;
+    atomic_int cam_speed_pct;
     atomic_int load_stage;
 
     // EGL / GLES2 state owned strictly by game_thread_main:
@@ -286,10 +287,13 @@ typedef struct {
     PFN_eglClientWaitSyncKHR pfnClientWaitSyncKHR;
     uint64_t last_load_swap_us;
 
-    // On-GPU offscreen FBO that Torque renders into via gl4es (zero glReadPixels!)
-    GLuint game_fbo;
-    GLuint game_tex;
+    // Ping-pong double-buffered on-GPU offscreen FBOs that Torque renders into via gl4es
+    // (eliminates cross-context texture read/write flicker on dialogs with zero CPU stall!)
+    GLuint game_fbo[2];
+    GLuint game_tex[2];
     GLuint game_depth;
+    WW2EGLSyncKHR blit_done_sync[2];
+    int fbo_idx;
     int fbo_w;
     int fbo_h;
 
@@ -410,38 +414,43 @@ static GLuint compile_es_shader(GLenum type, const char* src) {
 
 static void create_or_resize_game_fbo(int w, int h) {
     if (w < 64 || h < 64) return;
-    if (g_app.game_fbo && g_app.fbo_w == w && g_app.fbo_h == h) return;
+    if (g_app.game_fbo[0] && g_app.fbo_w == w && g_app.fbo_h == h) return;
 
-    if (!g_app.game_fbo) {
-        g_es.GenFramebuffers(1, &g_app.game_fbo);
-        g_es.GenTextures(1, &g_app.game_tex);
+    if (!g_app.game_fbo[0]) {
+        g_es.GenFramebuffers(2, g_app.game_fbo);
+        g_es.GenTextures(2, g_app.game_tex);
         g_es.GenRenderbuffers(1, &g_app.game_depth);
     }
-
-    g_es.BindTexture(GL_TEXTURE_2D, g_app.game_tex);
-    g_es.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    g_es.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    g_es.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    g_es.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    g_es.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
 
     g_es.BindRenderbuffer(GL_RENDERBUFFER, g_app.game_depth);
     g_es.RenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24_OES, w, h);
 
-    g_es.BindFramebuffer(GL_FRAMEBUFFER, g_app.game_fbo);
-    g_es.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_app.game_tex, 0);
-    g_es.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, g_app.game_depth);
-    if (g_es.CheckFramebufferStatus &&
-        g_es.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-        g_es.BindRenderbuffer(GL_RENDERBUFFER, g_app.game_depth);
-        g_es.RenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, w, h);
+    for (int i = 0; i < 2; i++) {
+        g_es.BindTexture(GL_TEXTURE_2D, g_app.game_tex[i]);
+        g_es.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        g_es.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        g_es.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        g_es.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        g_es.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+
+        g_es.BindFramebuffer(GL_FRAMEBUFFER, g_app.game_fbo[i]);
+        g_es.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_app.game_tex[i], 0);
         g_es.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, g_app.game_depth);
-        LOGI("FBO depth fallback to DEPTH_COMPONENT16 (status=0x%x)",
-             g_es.CheckFramebufferStatus(GL_FRAMEBUFFER));
+        if (i == 0 && g_es.CheckFramebufferStatus &&
+            g_es.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            g_es.BindRenderbuffer(GL_RENDERBUFFER, g_app.game_depth);
+            g_es.RenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, w, h);
+            g_es.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, g_app.game_depth);
+            LOGI("FBO depth fallback to DEPTH_COMPONENT16 (status=0x%x)",
+                 g_es.CheckFramebufferStatus(GL_FRAMEBUFFER));
+        }
     }
+    g_app.fbo_idx = 0;
+    g_es.BindFramebuffer(GL_FRAMEBUFFER, g_app.game_fbo[0]);
     g_app.fbo_w = w;
     g_app.fbo_h = h;
-    LOGI("Game GPU FBO ready: %dx%d (fbo=%u tex=%u)", w, h, g_app.game_fbo, g_app.game_tex);
+    LOGI("Double-buffered GPU FBO ready: %dx%d (fbo=[%u,%u] tex=[%u,%u])",
+         w, h, g_app.game_fbo[0], g_app.game_fbo[1], g_app.game_tex[0], g_app.game_tex[1]);
 }
 
 static void init_blit_program(void) {
@@ -493,7 +502,9 @@ static void android_sync_window_surface(void) {
             eglMakeCurrent(g_app.dpy, g_app.win_surf, g_app.win_surf, g_app.blit_ctx);
             eglSwapInterval(g_app.dpy, 1);
             eglMakeCurrent(g_app.dpy, g_app.pbuf_surf, g_app.pbuf_surf, g_app.ctx);
-            if (g_app.game_fbo) g_es.BindFramebuffer(GL_FRAMEBUFFER, g_app.game_fbo);
+            if (g_app.game_fbo[g_app.fbo_idx]) {
+                g_es.BindFramebuffer(GL_FRAMEBUFFER, g_app.game_fbo[g_app.fbo_idx]);
+            }
             LOGI("Bound new ANativeWindow EGLSurface on shared blit_ctx (gl4es untouched!)");
         } else {
             LOGE("eglCreateWindowSurface failed: 0x%x", eglGetError());
@@ -562,8 +573,8 @@ void ww2_android_gl_ensure_context(void) {
 }
 
 void ww2_android_gl_bind_game_fbo(void) {
-    if (g_app.game_fbo && g_es.BindFramebuffer) {
-        g_es.BindFramebuffer(GL_FRAMEBUFFER, g_app.game_fbo);
+    if (g_app.game_fbo[g_app.fbo_idx] && g_es.BindFramebuffer) {
+        g_es.BindFramebuffer(GL_FRAMEBUFFER, g_app.game_fbo[g_app.fbo_idx]);
     }
 }
 
@@ -632,11 +643,14 @@ void ww2_android_gl_swap_buffers(WWProcess* p) {
         return;
     }
 
-    // Synchronize game_tex writes before cross-context sampling (GPU-side fence: zero CPU stall!)
-    WW2EGLSyncKHR sync = NULL;
-    if (g_app.pfnCreateSyncKHR && g_app.pfnDestroySyncKHR &&
-        (g_app.pfnWaitSyncKHR || g_app.pfnClientWaitSyncKHR)) {
-        sync = g_app.pfnCreateSyncKHR(g_app.dpy, EGL_SYNC_FENCE_KHR, NULL);
+    const int cur = g_app.fbo_idx;
+    const bool has_fence = (g_app.pfnCreateSyncKHR != NULL && g_app.pfnDestroySyncKHR != NULL &&
+                            (g_app.pfnWaitSyncKHR != NULL || g_app.pfnClientWaitSyncKHR != NULL));
+
+    // Synchronize game_tex[cur] writes before cross-context sampling (GPU-side fence: zero CPU stall!)
+    WW2EGLSyncKHR render_sync = NULL;
+    if (has_fence) {
+        render_sync = g_app.pfnCreateSyncKHR(g_app.dpy, EGL_SYNC_FENCE_KHR, NULL);
         if (g_es.Flush) g_es.Flush();
     } else if (g_es.Finish) {
         g_es.Finish();
@@ -644,17 +658,17 @@ void ww2_android_gl_swap_buffers(WWProcess* p) {
 
     // Switch exclusively to shared blit_ctx (gl4es's GLES2 state cache is 100% untouched!)
     if (!eglMakeCurrent(g_app.dpy, g_app.win_surf, g_app.win_surf, g_app.blit_ctx)) {
-        if (sync) g_app.pfnDestroySyncKHR(g_app.dpy, sync);
+        if (render_sync) g_app.pfnDestroySyncKHR(g_app.dpy, render_sync);
         eglMakeCurrent(g_app.dpy, g_app.pbuf_surf, g_app.pbuf_surf, g_app.ctx);
-        if (g_app.game_fbo) g_es.BindFramebuffer(GL_FRAMEBUFFER, g_app.game_fbo);
+        if (g_app.game_fbo[cur]) g_es.BindFramebuffer(GL_FRAMEBUFFER, g_app.game_fbo[cur]);
         return;
     }
 
-    if (sync) {
+    if (render_sync) {
         if (g_app.pfnWaitSyncKHR) {
-            g_app.pfnWaitSyncKHR(g_app.dpy, sync, 0);
+            g_app.pfnWaitSyncKHR(g_app.dpy, render_sync, 0);
         } else if (g_app.pfnClientWaitSyncKHR) {
-            g_app.pfnClientWaitSyncKHR(g_app.dpy, sync, 0, EGL_FOREVER_KHR);
+            g_app.pfnClientWaitSyncKHR(g_app.dpy, render_sync, 0, EGL_FOREVER_KHR);
         }
     }
 
@@ -672,7 +686,7 @@ void ww2_android_gl_swap_buffers(WWProcess* p) {
     atomic_store(&g_app.vp_w, vpw);
     atomic_store(&g_app.vp_h, vph);
 
-    // Composite shared g_app.game_tex onto ANativeWindow framebuffer 0 (ZERO glReadPixels!)
+    // Composite shared g_app.game_tex[cur] onto ANativeWindow framebuffer 0 (ZERO glReadPixels!)
     static const GLfloat kQuad[16] = {
         -1.0f, -1.0f, 0.0f, 0.0f,
          1.0f, -1.0f, 1.0f, 0.0f,
@@ -693,7 +707,7 @@ void ww2_android_gl_swap_buffers(WWProcess* p) {
     g_es.Viewport(vx, gl_y, vpw, vph);
     g_es.UseProgram(g_app.blit_prog);
     g_es.ActiveTexture(GL_TEXTURE0);
-    g_es.BindTexture(GL_TEXTURE_2D, g_app.game_tex);
+    g_es.BindTexture(GL_TEXTURE_2D, g_app.game_tex[cur]);
     g_es.Uniform1i(g_app.loc_tex, 0);
     g_es.EnableVertexAttribArray((GLuint)g_app.loc_pos);
     g_es.EnableVertexAttribArray((GLuint)g_app.loc_uv);
@@ -705,24 +719,75 @@ void ww2_android_gl_swap_buffers(WWProcess* p) {
         EGLint err = eglGetError();
         LOGE("eglSwapBuffers failed (err=0x%x)", err);
         if (err == EGL_BAD_SURFACE || err == EGL_BAD_NATIVE_WINDOW) {
+            if (render_sync) g_app.pfnDestroySyncKHR(g_app.dpy, render_sync);
             eglMakeCurrent(g_app.dpy, g_app.pbuf_surf, g_app.pbuf_surf, g_app.ctx);
             eglDestroySurface(g_app.dpy, g_app.win_surf);
             g_app.win_surf = EGL_NO_SURFACE;
-            if (sync) g_app.pfnDestroySyncKHR(g_app.dpy, sync);
-            if (g_app.game_fbo) g_es.BindFramebuffer(GL_FRAMEBUFFER, g_app.game_fbo);
+            if (g_app.game_fbo[cur]) g_es.BindFramebuffer(GL_FRAMEBUFFER, g_app.game_fbo[cur]);
             return;
         }
     }
 
-    if (sync) g_app.pfnDestroySyncKHR(g_app.dpy, sync);
+    if (render_sync) g_app.pfnDestroySyncKHR(g_app.dpy, render_sync);
 
-    // Return to gl4es-exclusive context on pbuf_surf + game_fbo
+    // Record GPU fence marking when blit_ctx finishes sampling game_tex[cur]
+    if (has_fence) {
+        if (g_app.blit_done_sync[cur]) {
+            g_app.pfnDestroySyncKHR(g_app.dpy, g_app.blit_done_sync[cur]);
+        }
+        g_app.blit_done_sync[cur] = g_app.pfnCreateSyncKHR(g_app.dpy, EGL_SYNC_FENCE_KHR, NULL);
+        if (g_es.Flush) g_es.Flush();
+    } else if (g_es.Finish) {
+        g_es.Finish();
+    }
+
+    // Ping-pong to the other FBO slot so gl4es NEVER overwrites the texture blit_ctx is sampling!
+    const int next = cur ^ 1;
+    g_app.fbo_idx = next;
+
+    // Return to gl4es-exclusive context on pbuf_surf + game_fbo[next]
     eglMakeCurrent(g_app.dpy, g_app.pbuf_surf, g_app.pbuf_surf, g_app.ctx);
-    if (g_app.game_fbo) g_es.BindFramebuffer(GL_FRAMEBUFFER, g_app.game_fbo);
+    if (g_app.blit_done_sync[next]) {
+        if (g_app.pfnWaitSyncKHR) {
+            g_app.pfnWaitSyncKHR(g_app.dpy, g_app.blit_done_sync[next], 0);
+        } else if (g_app.pfnClientWaitSyncKHR) {
+            g_app.pfnClientWaitSyncKHR(g_app.dpy, g_app.blit_done_sync[next], 0, EGL_FOREVER_KHR);
+        }
+        g_app.pfnDestroySyncKHR(g_app.dpy, g_app.blit_done_sync[next]);
+        g_app.blit_done_sync[next] = NULL;
+    }
+    if (g_app.game_fbo[next]) g_es.BindFramebuffer(GL_FRAMEBUFFER, g_app.game_fbo[next]);
 }
 
 static void android_gl_teardown(void) {
     if (g_app.dpy != EGL_NO_DISPLAY) {
+        for (int i = 0; i < 2; i++) {
+            if (g_app.blit_done_sync[i] && g_app.pfnDestroySyncKHR) {
+                g_app.pfnDestroySyncKHR(g_app.dpy, g_app.blit_done_sync[i]);
+                g_app.blit_done_sync[i] = NULL;
+            }
+        }
+        // Tear down gl4es cleanly while g_app.ctx is current so reopen in same Android
+        // process re-initializes a fresh glstate & FPE shader cache (zero blackscreen!).
+        if (g_app.ctx != EGL_NO_CONTEXT && g_app.pbuf_surf != EGL_NO_SURFACE) {
+            if (eglMakeCurrent(g_app.dpy, g_app.pbuf_surf, g_app.pbuf_surf, g_app.ctx)) {
+                if (g_app.game_fbo[0] && g_es.DeleteFramebuffers) g_es.DeleteFramebuffers(2, g_app.game_fbo);
+                if (g_app.game_tex[0] && g_es.DeleteTextures) g_es.DeleteTextures(2, g_app.game_tex);
+                if (g_app.game_depth && g_es.DeleteRenderbuffers) g_es.DeleteRenderbuffers(1, &g_app.game_depth);
+                if (g_app.gl4es_ready) {
+                    close_gl4es();
+                    g_app.gl4es_ready = false;
+                }
+            }
+        } else if (g_app.gl4es_ready) {
+            close_gl4es();
+            g_app.gl4es_ready = false;
+        }
+        if (g_app.blit_ctx != EGL_NO_CONTEXT && g_app.pbuf_surf != EGL_NO_SURFACE && g_app.blit_prog) {
+            if (eglMakeCurrent(g_app.dpy, g_app.pbuf_surf, g_app.pbuf_surf, g_app.blit_ctx)) {
+                if (g_es.DeleteProgram) g_es.DeleteProgram(g_app.blit_prog);
+            }
+        }
         eglMakeCurrent(g_app.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         if (g_app.win_surf != EGL_NO_SURFACE) eglDestroySurface(g_app.dpy, g_app.win_surf);
         if (g_app.pbuf_surf != EGL_NO_SURFACE) eglDestroySurface(g_app.dpy, g_app.pbuf_surf);
@@ -736,8 +801,12 @@ static void android_gl_teardown(void) {
     g_app.blit_ctx = EGL_NO_CONTEXT;
     g_app.win_surf = EGL_NO_SURFACE;
     g_app.pbuf_surf = EGL_NO_SURFACE;
-    g_app.game_fbo = g_app.game_tex = g_app.game_depth = g_app.blit_prog = 0;
-    g_app.fbo_w = g_app.fbo_h = 0;
+    g_app.game_fbo[0] = g_app.game_fbo[1] = 0;
+    g_app.game_tex[0] = g_app.game_tex[1] = 0;
+    g_app.game_depth = g_app.blit_prog = 0;
+    g_app.fbo_idx = g_app.fbo_w = g_app.fbo_h = 0;
+    g_app.last_load_swap_us = 0;
+    g_app.gl4es_ready = false;
 }
 
 // ---- Game Thread ----
@@ -793,6 +862,8 @@ static void* game_thread_main(void* arg) {
     if (atomic_load(&g_app.paused)) ww_set_paused(p, true);
     ww_set_camera_pad_vec(p, (int16_t)atomic_load(&g_app.cam_pad_dx),
                           (int16_t)atomic_load(&g_app.cam_pad_dy));
+    int spd = atomic_load(&g_app.cam_speed_pct);
+    atomic_store(&p->cam_speed_pct, spd > 0 ? spd : 45);
 
     if (!ww_process_load_image(p, img_buf, img_sz)) {
         free(img_buf);
@@ -863,7 +934,7 @@ static void bind_activity_refs(JNIEnv* env, jobject thiz, jobject jassets) {
     pthread_mutex_unlock(&g_app.jni_mu);
 }
 
-static void join_and_reset_threads(void) {
+static void join_and_reset_threads(bool clear_pending_win) {
     if (g_app.game_thread_valid) {
         atomic_store(&g_app.stop_requested, true);
         atomic_store(&g_app.paused, false);
@@ -874,10 +945,12 @@ static void join_and_reset_threads(void) {
         pthread_join(g_app.game_tid, NULL);
         g_app.game_thread_valid = false;
     }
-    pthread_mutex_lock(&g_app.win_mu);
-    if (g_app.pending_win) { ANativeWindow_release(g_app.pending_win); g_app.pending_win = NULL; }
-    g_app.win_changed = false;
-    pthread_mutex_unlock(&g_app.win_mu);
+    if (clear_pending_win) {
+        pthread_mutex_lock(&g_app.win_mu);
+        if (g_app.pending_win) { ANativeWindow_release(g_app.pending_win); g_app.pending_win = NULL; }
+        g_app.win_changed = false;
+        pthread_mutex_unlock(&g_app.win_mu);
+    }
 
     atomic_store(&g_app.load_stage, 0);
     atomic_store(&g_app.game_exited, false);
@@ -917,7 +990,7 @@ Java_com_westward2_recomp_MainActivity_nativeStart(JNIEnv* env, jobject thiz, jo
     }
 
     if (g_app.started || g_app.game_thread_valid) {
-        join_and_reset_threads();
+        join_and_reset_threads(false);
     }
 
     g_app.started = true;
@@ -1047,6 +1120,14 @@ Java_com_westward2_recomp_MainActivity_nativeSetCameraPadVec(JNIEnv* env, jobjec
     if (g_app.proc) ww_set_camera_pad_vec(g_app.proc, (int16_t)dx, (int16_t)dy);
 }
 
+JNIEXPORT void JNICALL
+Java_com_westward2_recomp_MainActivity_nativeSetCameraSpeed(JNIEnv* env, jobject thiz, jint pct) {
+    (void)env; (void)thiz;
+    int clamped = (pct < 15) ? 15 : ((pct > 100) ? 100 : (int)pct);
+    atomic_store(&g_app.cam_speed_pct, clamped);
+    if (g_app.proc) atomic_store(&g_app.proc->cam_speed_pct, clamped);
+}
+
 JNIEXPORT jint JNICALL
 Java_com_westward2_recomp_MainActivity_nativeGetLoadProgress(JNIEnv* env, jobject thiz) {
     (void)env; (void)thiz;
@@ -1140,7 +1221,7 @@ Java_com_westward2_recomp_MainActivity_nativeShutdown(JNIEnv* env, jobject thiz)
     (void)thiz;
     if (!g_app.started && !g_app.game_thread_valid) return;
     LOGI("Shutting down Westward II cleanly for restart-safe exit");
-    join_and_reset_threads();
+    join_and_reset_threads(true);
     pthread_mutex_lock(&g_app.jni_mu);
     if (g_app.activity_ref) { (*env)->DeleteGlobalRef(env, g_app.activity_ref); g_app.activity_ref = NULL; }
     pthread_mutex_unlock(&g_app.jni_mu);

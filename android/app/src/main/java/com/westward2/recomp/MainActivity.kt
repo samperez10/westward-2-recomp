@@ -65,8 +65,11 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         private const val PREFS_NAME = "westward2_prefs"
         private const val PREF_ASPECT_FILL = "aspect_fill"
         private const val PREF_TOUCH_PAD = "touch_pad_enabled"
+        private const val PREF_CAM_SPEED = "cam_speed_level"
         private const val PREF_MUTED = "muted"
         private const val PREF_SHOW_FPS = "show_fps"
+
+        private val CAM_SPEED_PCT = intArrayOf(28, 45, 70) // Slow, Normal, Fast
 
         private const val BTN_LEFT  = 1
         private const val BTN_RIGHT = 2
@@ -90,11 +93,13 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var splashFadingOut = false
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    private var aspectFill = false
     private var touchPadEnabled = true
     private var showFps = false
     private var shiftArmed = false
     private var shiftHeld = false
-    private var rclickHeld = false
+    private var orderArmed = false
+    private var orderHeld = false
     private var imeShown = false
     private var activityPaused = false
     private var fatalShown = false
@@ -229,10 +234,13 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val savedAspectFill = prefs.getBoolean(PREF_ASPECT_FILL, false)
         val savedTouchPad = prefs.getBoolean(PREF_TOUCH_PAD, true)
+        val savedCamSpeed = prefs.getInt(PREF_CAM_SPEED, 1).coerceIn(0, 2)
         val savedMuted = prefs.getBoolean(PREF_MUTED, false)
         showFps = prefs.getBoolean(PREF_SHOW_FPS, false)
+        aspectFill = savedAspectFill
         touchPadEnabled = savedTouchPad
         nativeSetAspectFill(savedAspectFill)
+        nativeSetCameraSpeed(CAM_SPEED_PCT[savedCamSpeed])
         nativeSetMuted(savedMuted)
 
         val root = FrameLayout(this).apply {
@@ -253,18 +261,20 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         touchControls = WwTouchControlsOverlay(
             context = this,
-            onCameraPadVec = { dx, dy -> nativeSetCameraPadVec(dx, dy) },
+            onCameraPadVec = { dx, dy ->
+                nativeSetCameraPadVec(dx, dy)
+                if ((dx != 0 || dy != 0) && gestureMode == GestureMode.ONE_FINGER_LMB) {
+                    nativeMouseMove(lastX, lastY, true)
+                }
+            },
             onShiftModeChanged = { armed, held ->
                 shiftArmed = armed
                 shiftHeld = held
             },
-            onRightClickTap = {
-                val cx = if (lastX > 0f) lastX else gameView.width * 0.5f
-                val cy = if (lastY > 0f) lastY else gameView.height * 0.5f
-                nativeMouseButton(BTN_RIGHT, true, cx, cy, false)
-                nativeMouseButton(BTN_RIGHT, false, cx, cy, false)
+            onOrderModeChanged = { armed, held ->
+                orderArmed = armed
+                orderHeld = held
             },
-            onRightClickHoldChanged = { held -> rclickHeld = held },
             onRotateTap = {
                 nativeKey('R'.code, true)
                 nativeKey('R'.code, false)
@@ -315,9 +325,11 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             context = this,
             initialAspectFill = savedAspectFill,
             initialTouchPad = savedTouchPad,
+            initialCamSpeedLevel = savedCamSpeed,
             initialMuted = savedMuted,
             initialShowFps = showFps,
             onToggleAspect = { fill ->
+                aspectFill = fill
                 prefs.edit().putBoolean(PREF_ASPECT_FILL, fill).apply()
                 nativeSetAspectFill(fill)
                 touchControls.updateLayoutForAspect(fill)
@@ -326,6 +338,11 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 touchPadEnabled = enabled
                 if (!enabled) touchControls.resetAll()
                 prefs.edit().putBoolean(PREF_TOUCH_PAD, enabled).apply()
+            },
+            onCycleCamSpeed = { level ->
+                val idx = level.coerceIn(0, 2)
+                prefs.edit().putInt(PREF_CAM_SPEED, idx).apply()
+                nativeSetCameraSpeed(CAM_SPEED_PCT[idx])
             },
             onToggleMute = { muted ->
                 prefs.edit().putBoolean(PREF_MUTED, muted).apply()
@@ -447,6 +464,27 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.CENTER
         ))
+
+        val recompVer = try {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.0.0"
+        } catch (_: Exception) {
+            "1.0.0"
+        }
+        val credits = TextView(this).apply {
+            text = "Android Recomp v$recompVer\nPort by xnote12"
+            setTextColor(Color.parseColor("#B8D9C3A0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.MONOSPACE
+            setLineSpacing(2f * dp, 1f)
+        }
+        container.addView(credits, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.START
+        ).apply {
+            marginStart = (20 * dp).toInt()
+            bottomMargin = (16 * dp).toInt()
+        })
 
         // Smooth 60fps breathing lantern glow & gentle emblem float (cancelled on dismiss)
         val pulse = ValueAnimator.ofFloat(0f, 1f).apply {
@@ -689,6 +727,16 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
+    private fun isInPillarboxMargin(x: Float): Boolean {
+        if (aspectFill) return false
+        val vw = gameView.width.toFloat()
+        val vh = gameView.height.toFloat()
+        if (vw <= 0f || vh <= 0f) return false
+        val gameW = minOf(vw, vh * (4f / 3f))
+        val margin = (vw - gameW) * 0.5f
+        return margin > 8f && (x < margin || x > vw - margin)
+    }
+
     // ---- Multi-Touch Westward II 3D RTS Gesture Controller ----
 
     private fun handleTouchEvent(ev: MotionEvent): Boolean {
@@ -709,7 +757,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 lastX = ev.x
                 lastY = ev.y
                 val useShift = shiftArmed || shiftHeld
-                if (rclickHeld) {
+                val useOrder = orderArmed || orderHeld
+                if (useOrder) {
                     gestureMode = GestureMode.ONE_FINGER_RMB
                     nativeMouseMove(lastX, lastY, true)
                     nativeMouseButton(BTN_RIGHT, true, lastX, lastY, useShift)
@@ -722,6 +771,14 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
             MotionEvent.ACTION_POINTER_DOWN -> {
                 if (ev.pointerCount == 2) {
+                    // Never drop an active settler dotted-line drag if the 2nd finger
+                    // accidentally brushed the black pillarbox margin near the touch controls!
+                    val newIdx = ev.actionIndex
+                    if ((gestureMode == GestureMode.ONE_FINGER_LMB || gestureMode == GestureMode.ONE_FINGER_RMB) &&
+                        isInPillarboxMargin(ev.getX(newIdx))
+                    ) {
+                        return true
+                    }
                     if (gestureMode == GestureMode.ONE_FINGER_LMB) {
                         nativeMouseButton(BTN_LEFT, false, lastX, lastY, false)
                     } else if (gestureMode == GestureMode.ONE_FINGER_RMB) {
@@ -821,9 +878,11 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                val usedShift = (gestureMode == GestureMode.ONE_FINGER_LMB || gestureMode == GestureMode.ONE_FINGER_RMB)
+                val usedLmb = (gestureMode == GestureMode.ONE_FINGER_LMB)
+                val usedRmb = (gestureMode == GestureMode.ONE_FINGER_RMB)
                 releaseAllGestures()
-                if (usedShift) touchControls.disarmShiftIfOneShot()
+                if (usedLmb || usedRmb) touchControls.disarmShiftIfOneShot()
+                if (usedRmb) touchControls.disarmOrderIfOneShot()
             }
         }
         return true
@@ -1016,20 +1075,20 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             val guide = """
                 TOUCH & 3D CAMERA CONTROLS
                 • 1-Finger Tap: Select Hero, Settler, Building, or HUD button
-                • 1-Finger Drag: Lasso box-select multiple settlers
-                • Bottom-Left Compass Pad: Smooth 360° analog camera pan
+                • 1-Finger Drag: Drag settler dotted line to destination, or lasso-select multiple settlers
+                • Bottom-Left Compass Pad: Smooth 360° analog camera pan (works simultaneously while dragging a settler's dotted line!)
                 • 2-Finger Pinch: Zoom 3D camera in / out
                 • 2-Finger Drag: Free 3D camera orbit / rotate
-                • 2-Finger Quick Tap: Right-Click (cancel / order)
+                • 2-Finger Quick Tap: Instant Right-Click (order / cancel)
 
                 ACTION BUTTONS (IN-GAME)
-                • HERO (F1): Jump camera to Hero / cycle Heroes
-                • ROT (R): Rotate 3D building before placing
-                • SHIFT: Tap to arm or hold for multi-select & queued actions
-                • R-CLK: Tap to cancel placement / Right-Click; hold for RMB drag
+                • ORDER (Flag): Tap once to arm gold -> tap any spot, building, or bandit to order selected unit(s) there (or hold for rapid orders)
+                • SHIFT (Multi-Select): Tap to arm or hold to add/remove units from selection
+                • ROT (Rotate Arrow): Rotate 3D building before placing (R)
+                • HERO (Sheriff Star): Jump camera to Hero / cycle Heroes (F1)
 
                 QUICK MENU (RIGHT EDGE TAB ‹)
-                • Switch FIT 4:3 / FILL display, toggle Touch Pad, Audio, FPS counter, or ESC.
+                • Switch FIT 4:3 / FILL display, adjust Cam Speed (Slow / Normal / Fast), toggle Touch Pad, Audio, FPS counter, or ESC.
 
                 EXTERNAL MOUSE & KEYBOARD
                 • Full USB/Bluetooth mouse (left/right click, wheel zoom) and keyboard (WASD/Arrows, Space+Drag rotate, R rotate building, B build menu, F1-F6 hotkeys) supported automatically.
@@ -1059,6 +1118,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private external fun nativeKey(vk: Int, down: Boolean)
     private external fun nativeChar(ch: Int)
     private external fun nativeSetCameraPadVec(dx: Int, dy: Int)
+    private external fun nativeSetCameraSpeed(pct: Int)
     private external fun nativeGetLoadProgress(): Int
     private external fun nativeGetFrameCount(): Long
     private external fun nativeGetFpsX10(): Int
