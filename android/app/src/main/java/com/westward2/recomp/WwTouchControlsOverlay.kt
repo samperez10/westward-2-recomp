@@ -766,6 +766,7 @@ class WwTouchControlsOverlay(
         private var locked = false
         private var pressing = false
         private var longPressFired = false
+        private var wasLockedOnDown = false
         private var downMs = 0L
 
         private val longPressRunnable = Runnable {
@@ -879,6 +880,7 @@ class WwTouchControlsOverlay(
             locked = false
             pressing = false
             longPressFired = false
+            wasLockedOnDown = false
             ctxPressed = false
             animatePressScale(false)
             onModeChanged(false, false)
@@ -921,28 +923,44 @@ class WwTouchControlsOverlay(
                         downMs = ev.eventTime
                         pressing = true
                         longPressFired = false
+                        wasLockedOnDown = locked
                         animatePressScale(true)
                         removeCallbacks(longPressRunnable)
-                        postDelayed(longPressRunnable, 380L)
+                        if (!locked) {
+                            postDelayed(longPressRunnable, 380L)
+                        }
                         refreshAlpha()
                         invalidate()
                         return true
                     }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (pressing && !longPressFired) {
+                            val slop = 24f * d
+                            if (ev.x < -slop || ev.x > width + slop || ev.y < -slop || ev.y > height + slop) {
+                                removeCallbacks(longPressRunnable)
+                            }
+                        }
+                        return true
+                    }
                     MotionEvent.ACTION_UP -> {
                         removeCallbacks(longPressRunnable)
+                        val dt = ev.eventTime - downMs
+                        val slop = 24f * d
+                        val inside = ev.x in -slop..(width + slop) && ev.y in -slop..(height + slop)
                         pressing = false
                         animatePressScale(false)
                         if (!longPressFired) {
-                            if (locked || armed) {
+                            if (wasLockedOnDown) {
                                 locked = false
                                 armed = false
                                 onModeChanged(false, false)
-                            } else {
-                                armed = true
-                                onModeChanged(true, false)
+                            } else if (dt < 380L && inside) {
+                                armed = !armed
+                                onModeChanged(armed, false)
                             }
                         }
                         longPressFired = false
+                        wasLockedOnDown = false
                         refreshAlpha()
                         invalidate()
                         return true
@@ -951,6 +969,7 @@ class WwTouchControlsOverlay(
                         removeCallbacks(longPressRunnable)
                         pressing = false
                         longPressFired = false
+                        wasLockedOnDown = false
                         animatePressScale(false)
                         refreshAlpha()
                         invalidate()

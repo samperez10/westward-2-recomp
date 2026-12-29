@@ -1444,6 +1444,19 @@ Java_com_westward2_recomp_MainActivity_nativeGetImeText(JNIEnv* env, jobject thi
 }
 
 JNIEXPORT jboolean JNICALL
+Java_com_westward2_recomp_MainActivity_nativeIsPointInViewport(JNIEnv* env, jobject thiz, jfloat vx, jfloat vy) {
+    (void)env; (void)thiz;
+    int x = atomic_load(&g_app.vp_x);
+    int y = atomic_load(&g_app.vp_y);
+    int w = atomic_load(&g_app.vp_w);
+    int h = atomic_load(&g_app.vp_h);
+    if (w <= 0 || h <= 0) return JNI_TRUE;
+    bool inside = (vx >= (float)x && vx <= (float)(x + w) &&
+                   vy >= (float)y && vy <= (float)(y + h));
+    return inside ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
 Java_com_westward2_recomp_MainActivity_nativeIsPointInImeBox(JNIEnv* env, jobject thiz, jfloat vx, jfloat vy) {
     (void)env; (void)thiz;
     WWProcess* p = g_app.proc;

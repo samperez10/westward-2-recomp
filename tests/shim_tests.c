@@ -499,37 +499,44 @@ static void test_hooks_gate(WWProcess* p) {
     CHECK(fabsf(mem_rd_f32(p->cpu.mem, 0x008694d0u) - 1.0f) < 0.002f,
           "MainMenuGui restores gIconScaleX back to 1.0");
 
-    // Case 8: Live CmdStateTracker::hasSelection() tracking via RootGroup (0x0089e720)
-    // Back in PlayGui: attach synthetic RootGroup -> CmdStateTracker -> sel_mgr -> sel_list -> vec
+    // Case 8: Live gSelection global RB-tree tracking at 0x0088bf40 (key 0 = $SELECT_ID)
+    // Back in PlayGui: synthesize MSVC8 std::map with head sentinel, root(key=1), left(key=0) -> SLSelectionList
     mem_wr32(p->cpu.mem, root_va + 0x08u, name_play);
-    uint32_t root_grp   = ww_heap_alloc(p, 0x50, true);
-    uint32_t root_kids  = ww_heap_alloc(p, 16, true);
-    uint32_t tracker_va = ww_heap_alloc(p, 0x60, true);
-    uint32_t name_trk   = ww_heap_alloc(p, 32, true);
-    uint32_t sel_mgr    = ww_heap_alloc(p, 0x20, true);
+    uint32_t gsel_map   = ww_heap_alloc(p, 0x10, true);
+    uint32_t rb_head    = ww_heap_alloc(p, 0x20, true);
+    uint32_t rb_root    = ww_heap_alloc(p, 0x20, true);
+    uint32_t rb_key0    = ww_heap_alloc(p, 0x20, true);
     uint32_t sel_list   = ww_heap_alloc(p, 0x40, true);
     uint32_t sel_vec    = ww_heap_alloc(p, 0x10, true);
-    memcpy(p->cpu.mem + name_trk, "CmdStateTracker", 16);
-    mem_wr32(p->cpu.mem, root_kids, tracker_va);
-    mem_wr32(p->cpu.mem, root_grp + 0x38u, 1u);
-    mem_wr32(p->cpu.mem, root_grp + 0x40u, root_kids);
-    mem_wr32(p->cpu.mem, tracker_va + 0x08u, name_trk);
-    mem_wr32(p->cpu.mem, tracker_va + 0x48u, sel_mgr);
-    mem_wr32(p->cpu.mem, sel_mgr + 0x10u, sel_list);
+    // Sentinel _Myhead: _Isnil = 1, _Parent (+4) = rb_root
+    mem_wr8(p->cpu.mem,  rb_head + 0x1du, 1u);
+    mem_wr32(p->cpu.mem, rb_head + 0x04u, rb_root);
+    // Root node: key=1, left=rb_key0, right=rb_head, _Isnil=0
+    mem_wr32(p->cpu.mem, rb_root + 0x00u, rb_key0);
+    mem_wr32(p->cpu.mem, rb_root + 0x08u, rb_head);
+    mem_wr32(p->cpu.mem, rb_root + 0x0cu, 1u);
+    mem_wr8(p->cpu.mem,  rb_root + 0x1du, 0u);
+    // Left child node: key=0 ($SELECT_ID), value (+0x10) = sel_list, left/right = rb_head, _Isnil=0
+    mem_wr32(p->cpu.mem, rb_key0 + 0x00u, rb_head);
+    mem_wr32(p->cpu.mem, rb_key0 + 0x08u, rb_head);
+    mem_wr32(p->cpu.mem, rb_key0 + 0x0cu, 0u);
+    mem_wr32(p->cpu.mem, rb_key0 + 0x10u, sel_list);
+    mem_wr8(p->cpu.mem,  rb_key0 + 0x1du, 0u);
+    mem_wr32(p->cpu.mem, gsel_map + 0x04u, rb_head);
     mem_wr32(p->cpu.mem, sel_list + 0x38u, sel_vec);
     mem_wr32(p->cpu.mem, sel_vec + 0x04u, 0x06100000u); // begin
     mem_wr32(p->cpu.mem, sel_vec + 0x08u, 0x06100004u); // end (1 selected settler)
-    mem_wr32(p->cpu.mem, 0x0089e720u, root_grp);
+    mem_wr32(p->cpu.mem, 0x0088bf40u, gsel_map);
     ww2_hooks_tick(p);
     CHECK((ww_get_ui_state(p) & WW_STATE_HAS_SELECTION) != 0u,
-          "Selected settler in CmdStateTracker sets WW_STATE_HAS_SELECTION");
+          "Selected settler in gSelection[0] sets WW_STATE_HAS_SELECTION");
 
     // Deselect settler (end == begin) -> WW_STATE_HAS_SELECTION must clear!
     mem_wr32(p->cpu.mem, sel_vec + 0x08u, 0x06100000u);
     ww2_hooks_tick(p);
     CHECK((ww_get_ui_state(p) & WW_STATE_HAS_SELECTION) == 0u,
-          "Cleared CmdStateTracker selection clears WW_STATE_HAS_SELECTION");
-    mem_wr32(p->cpu.mem, 0x0089e720u, 0u);
+          "Cleared gSelection[0] selection clears WW_STATE_HAS_SELECTION");
+    mem_wr32(p->cpu.mem, 0x0088bf40u, 0u);
 }
 
 static void test_keyboard_mapping(WWProcess* p) {

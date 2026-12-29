@@ -147,10 +147,14 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var twoLastPanX = 0f
     private var twoLastPanY = 0f
     private var twoLastPanMs = 0L
+    private var twoPanVelX = 0f
+    private var twoPanVelY = 0f
     private var twoStartDist = 0f
     private var twoLastPinchDist = 0f
     private val stopTwoFingerPanRunnable = Runnable {
         if (gestureMode == GestureMode.TWO_FINGER_PAN && !touchControls.isCameraPadActive()) {
+            twoPanVelX = 0f
+            twoPanVelY = 0f
             nativeSetCameraPadVec(0, 0)
         }
     }
@@ -351,7 +355,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 orderArmed = armed
                 orderLocked = locked
             },
-            canLockOrder = { hasSelection && !placingBuilding },
+            canLockOrder = {
+                !placingBuilding && ((nativeGetUiState() and STATE_HAS_SELECTION) != 0)
+            },
             onRotateTap = {
                 if (placingBuilding && canRotateBuilding) {
                     nativeKey('R'.code, true)
@@ -868,14 +874,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun isInPillarboxMargin(x: Float): Boolean {
-        val vw = gameView.width.toFloat()
         val vh = gameView.height.toFloat()
-        if (vw <= 0f || vh <= 0f) return false
-        val effW = computeWideTargetWidth(viewMode).coerceAtLeast(1024)
-        val gameAspect = effW.toFloat() / 768f
-        val gameW = minOf(vw, vh * gameAspect)
-        val margin = (vw - gameW) * 0.5f
-        return margin > 8f && (x < margin || x > vw - margin)
+        if (vh <= 0f) return false
+        return !nativeIsPointInViewport(x, vh * 0.5f)
     }
 
     private fun isInPlayfield(y: Float): Boolean {
@@ -903,6 +904,12 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                // Strictly ignore touches in the black pillarbox margins outside the live blitted
+                // viewport (never blocks any rendered pixel in Classic 4:3, Wide 16:9, or Full Wide!)
+                if (!nativeIsPointInViewport(ev.x, ev.y)) {
+                    gestureMode = GestureMode.IDLE
+                    return true
+                }
                 primaryPtrId = ev.getPointerId(0)
                 lastX = ev.x
                 lastY = ev.y
@@ -929,13 +936,14 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
             MotionEvent.ACTION_POINTER_DOWN -> {
                 if (ev.pointerCount == 2) {
-                    // Never drop an active settler dotted-line or blueprint drag if the 2nd finger
-                    // accidentally brushed the black pillarbox margin near the touch controls!
+                    // Never hijack a stray palm in the black pillarbox into a 2-finger gesture,
+                    // and never drop an active drag if a 2nd finger brushes the black margin!
                     val newIdx = ev.actionIndex
-                    if ((gestureMode == GestureMode.ONE_FINGER_LMB ||
-                         gestureMode == GestureMode.ONE_FINGER_RMB ||
-                         gestureMode == GestureMode.ONE_FINGER_PLACE_PREVIEW) &&
-                        isInPillarboxMargin(ev.getX(newIdx))
+                    if (!nativeIsPointInViewport(ev.getX(newIdx), ev.getY(newIdx))) {
+                        return true
+                    }
+                    if (gestureMode == GestureMode.IDLE &&
+                        !nativeIsPointInViewport(ev.getX(0), ev.getY(0))
                     ) {
                         return true
                     }
@@ -1001,6 +1009,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                     twoLastPanX = mx
                                     twoLastPanY = my
                                     twoLastPanMs = SystemClock.uptimeMillis()
+                                    twoPanVelX = 0f
+                                    twoPanVelY = 0f
                                 }
                             }
                             lastX = mx
@@ -1018,15 +1028,20 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             twoLastPanX = mx
                             twoLastPanY = my
                             twoLastPanMs = now
-                            // Natural map-grab panning: drag fingers right -> pull map right (camera pans left)
+                            // Natural map-grab panning (EMA-smoothed across 60/90/120Hz touch rates,
+                            // matched to thumb compass pad speed & Quick Menu Cam Speed setting)
                             val norm = (minOf(gameView.width, gameView.height).toFloat().coerceAtLeast(360f)) * 0.0014f
-                            val vx = (ddx / dtMs.toFloat()) / norm
-                            val vy = (ddy / dtMs.toFloat()) / norm
-                            val panDx = (-vx * 420f).toInt().coerceIn(-1000, 1000)
-                            val panDy = (-vy * 420f).toInt().coerceIn(-1000, 1000)
+                            val instVx = (ddx / dtMs.toFloat()) / norm
+                            val instVy = (ddy / dtMs.toFloat()) / norm
+                            twoPanVelX = twoPanVelX * 0.45f + instVx * 0.55f
+                            twoPanVelY = twoPanVelY * 0.45f + instVy * 0.55f
+                            val vx = if (abs(twoPanVelX) < 0.025f) 0f else twoPanVelX
+                            val vy = if (abs(twoPanVelY) < 0.025f) 0f else twoPanVelY
+                            val panDx = (-vx * 1300f).toInt().coerceIn(-1000, 1000)
+                            val panDy = (-vy * 1300f).toInt().coerceIn(-1000, 1000)
                             nativeSetCameraPadVec(panDx, panDy)
                             mainHandler.removeCallbacks(stopTwoFingerPanRunnable)
-                            mainHandler.postDelayed(stopTwoFingerPanRunnable, 75L)
+                            mainHandler.postDelayed(stopTwoFingerPanRunnable, 105L)
                             lastX = mx
                             lastY = my
                         }
@@ -1406,6 +1421,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private external fun nativeSetRenderScale(pct: Int)
     private external fun nativeGetGameWidth(): Int
     private external fun nativeGetImeText(): String
+    private external fun nativeIsPointInViewport(vx: Float, vy: Float): Boolean
     private external fun nativeIsPointInImeBox(vx: Float, vy: Float): Boolean
     private external fun nativeGetLoadProgress(): Int
     private external fun nativeGetFrameCount(): Long
