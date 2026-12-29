@@ -112,6 +112,10 @@ bad_ptr:
     return false;
 }
 
+void ww2_rtti_bad_cast(CpuContext* ctx) {
+    recomp_unimplemented(ctx, 0x006f1256u, "Guest dynamic_cast<T&> failed (std::bad_cast)");
+}
+
 uint32_t ww2_seh_probe_read32(CpuContext* ctx, uint32_t va) {
     return ww2_hooks_va_readable((const WWProcess*)ctx, va, 4u) ? 1u : 0u;
 }

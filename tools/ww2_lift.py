@@ -350,7 +350,7 @@ def main() -> int:
             "        ctx->esp += 4u;\n"
             "        ctx->eax += ctx->edi;\n"
             "    } else if (is_ref != 0u) {\n"
-            "        recomp_unimplemented(ctx, 0x006f1256u, \"Guest dynamic_cast<T&> failed (std::bad_cast)\");\n"
+            "        ww2_rtti_bad_cast(ctx);\n"
             "    }\n"
             "    ctx->esi = saved_esi; ctx->edi = saved_edi; ctx->ebx = saved_ebx;\n"
             "    (void)pop32(ctx); return;"

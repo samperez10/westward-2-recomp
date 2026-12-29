@@ -119,6 +119,7 @@ void recomp_unimplemented(CpuContext* ctx, uint32_t va, const char* msg);
 void recomp_cpuid(CpuContext* ctx);
 bool recomp_cheat_hook(CpuContext* ctx, uint32_t va, void (*orig)(CpuContext*));
 bool ww2_rtti_inptr_valid(CpuContext* ctx, uint32_t inptr);
+void ww2_rtti_bad_cast(CpuContext* ctx);
 uint32_t ww2_seh_probe_read32(CpuContext* ctx, uint32_t va);
 bool ww2_guest_va_readable_ctx(const CpuContext* ctx, uint32_t va, uint32_t sz);
 
