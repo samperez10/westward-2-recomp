@@ -382,6 +382,8 @@ static uint32_t vk_to_scancode(uint32_t vk) {
         case '4': return 0x05u; case '5': return 0x06u; case '6': return 0x07u;
         case '7': return 0x08u; case '8': return 0x09u; case '9': return 0x0Au;
         case '0': return 0x0Bu;
+        case 0xBDu: return 0x0Cu; // OEM_MINUS ('-')
+        case 0xBBu: return 0x0Du; // OEM_PLUS ('=')
         case 0x08u: return 0x0Eu; // BACK
         case 0x09u: return 0x0Fu; // TAB
         case 'Q': return 0x10u; case 'W': return 0x11u; case 'E': return 0x12u;
@@ -397,6 +399,7 @@ static uint32_t vk_to_scancode(uint32_t vk) {
         case 'Z': return 0x2Cu; case 'X': return 0x2Du; case 'C': return 0x2Eu;
         case 'V': return 0x2Fu; case 'B': return 0x30u; case 'N': return 0x31u;
         case 'M': return 0x32u;
+        case 0x12u: return 0x38u; // ALT
         case 0x20u: return 0x39u; // SPACE
         case 0x70u: return 0x3Bu; // F1
         case 0x71u: return 0x3Cu; // F2
@@ -404,10 +407,24 @@ static uint32_t vk_to_scancode(uint32_t vk) {
         case 0x73u: return 0x3Eu; // F4
         case 0x74u: return 0x3Fu; // F5
         case 0x75u: return 0x40u; // F6
+        case 0x76u: return 0x41u; // F7
+        case 0x77u: return 0x42u; // F8
+        case 0x78u: return 0x43u; // F9
+        case 0x79u: return 0x44u; // F10
+        case 0x7Au: return 0x57u; // F11
+        case 0x7Bu: return 0x58u; // F12
+        case 0x68u: return 0x48u; // NUMPAD8
+        case 0x6Du: return 0x4Au; // SUBTRACT
+        case 0x64u: return 0x4Bu; // NUMPAD4
+        case 0x66u: return 0x4Du; // NUMPAD6
+        case 0x6Bu: return 0x4Eu; // ADD
+        case 0x62u: return 0x50u; // NUMPAD2
         case 0x26u: return 0x48u | 0x100u; // UP
+        case 0x21u: return 0x49u | 0x100u; // PRIOR (PageUp)
         case 0x25u: return 0x4Bu | 0x100u; // LEFT
         case 0x27u: return 0x4Du | 0x100u; // RIGHT
         case 0x28u: return 0x50u | 0x100u; // DOWN
+        case 0x22u: return 0x51u | 0x100u; // NEXT (PageDown)
         case 0x24u: return 0x47u | 0x100u; // HOME
         case 0x23u: return 0x4Fu | 0x100u; // END
         case 0x2Eu: return 0x53u | 0x100u; // DELETE

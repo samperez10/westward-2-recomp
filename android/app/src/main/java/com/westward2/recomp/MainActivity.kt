@@ -139,6 +139,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
     private var gestureMode = GestureMode.IDLE
     private var primaryPtrId = MotionEvent.INVALID_POINTER_ID
+    private var hwMouseButtons = 0
     private var lastX = 0f
     private var lastY = 0f
     private var twoDownTime = 0L
@@ -365,8 +366,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 }
             },
             onHeroTap = {
-                nativeKey(0x70, true) // VK_F1
-                nativeKey(0x70, false)
+                nativeKey(0x71, true) // VK_F2 (shortcutLocateHero in default.bind.cs)
+                nativeKey(0x71, false)
             },
             onPlaceConfirmTap = {
                 val px = if (placePreviewX > 0f) placePreviewX else gameView.width * 0.5f
@@ -826,6 +827,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         // Strictly match real USB/Bluetooth mice (never touchscreen/stylus hover!)
         if (!ev.isFromSource(InputDevice.SOURCE_MOUSE)) return false
         nativeSetHwMouse(true)
+        val shift = (ev.metaState and KeyEvent.META_SHIFT_ON) != 0
         return when (ev.actionMasked) {
             MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_HOVER_ENTER -> {
                 nativeMouseMove(ev.x, ev.y, true)
@@ -834,6 +836,31 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             MotionEvent.ACTION_HOVER_EXIT -> {
                 nativeMouseMove(ev.x, ev.y, false)
                 true
+            }
+            MotionEvent.ACTION_BUTTON_PRESS -> {
+                val btn = when (ev.actionButton) {
+                    MotionEvent.BUTTON_SECONDARY, MotionEvent.BUTTON_STYLUS_SECONDARY -> BTN_RIGHT
+                    MotionEvent.BUTTON_PRIMARY -> BTN_LEFT
+                    else -> 0
+                }
+                if (btn != 0 && (hwMouseButtons and btn) == 0) {
+                    hwMouseButtons = hwMouseButtons or btn
+                    nativeMouseMove(ev.x, ev.y, true)
+                    nativeMouseButton(btn, true, ev.x, ev.y, shift)
+                    true
+                } else btn != 0
+            }
+            MotionEvent.ACTION_BUTTON_RELEASE -> {
+                val btn = when (ev.actionButton) {
+                    MotionEvent.BUTTON_SECONDARY, MotionEvent.BUTTON_STYLUS_SECONDARY -> BTN_RIGHT
+                    MotionEvent.BUTTON_PRIMARY -> BTN_LEFT
+                    else -> 0
+                }
+                if (btn != 0 && (hwMouseButtons and btn) != 0) {
+                    hwMouseButtons = hwMouseButtons and btn.inv()
+                    nativeMouseButton(btn, false, ev.x, ev.y, shift)
+                    true
+                } else btn != 0
             }
             MotionEvent.ACTION_SCROLL -> {
                 val vscroll = ev.getAxisValue(MotionEvent.AXIS_VSCROLL)
@@ -1113,20 +1140,41 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         return true
     }
 
+    private fun syncHardwareMouseButtons(ev: MotionEvent, x: Float, y: Float, shift: Boolean) {
+        val state = ev.buttonState
+        var mask = 0
+        if ((state and MotionEvent.BUTTON_PRIMARY) != 0) mask = mask or BTN_LEFT
+        if ((state and (MotionEvent.BUTTON_SECONDARY or MotionEvent.BUTTON_STYLUS_SECONDARY)) != 0) {
+            mask = mask or BTN_RIGHT
+        }
+        // Fallback if a device delivers ACTION_DOWN with buttonState == 0
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN && mask == 0) mask = BTN_LEFT
+        if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) mask = 0
+        val changed = mask xor hwMouseButtons
+        if ((changed and BTN_LEFT) != 0) {
+            nativeMouseButton(BTN_LEFT, (mask and BTN_LEFT) != 0, x, y, shift)
+        }
+        if ((changed and BTN_RIGHT) != 0) {
+            nativeMouseButton(BTN_RIGHT, (mask and BTN_RIGHT) != 0, x, y, shift)
+        }
+        hwMouseButtons = mask
+    }
+
     private fun handleHardwareMouseTouch(ev: MotionEvent): Boolean {
         val x = ev.x
         val y = ev.y
         val shift = (ev.metaState and KeyEvent.META_SHIFT_ON) != 0
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                val btn = if ((ev.buttonState and MotionEvent.BUTTON_SECONDARY) != 0) BTN_RIGHT else BTN_LEFT
                 nativeMouseMove(x, y, true)
-                nativeMouseButton(btn, true, x, y, shift)
+                syncHardwareMouseButtons(ev, x, y, shift)
             }
-            MotionEvent.ACTION_MOVE -> nativeMouseMove(x, y, true)
+            MotionEvent.ACTION_MOVE -> {
+                nativeMouseMove(x, y, true)
+                syncHardwareMouseButtons(ev, x, y, shift)
+            }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                nativeMouseButton(BTN_LEFT, false, x, y, shift)
-                nativeMouseButton(BTN_RIGHT, false, x, y, shift)
+                syncHardwareMouseButtons(ev, x, y, shift)
                 nativeMouseMove(x, y, false)
             }
         }
@@ -1185,10 +1233,19 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         KeyEvent.KEYCODE_ESCAPE -> 0x1B
         KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_SHIFT_RIGHT -> 0x10
         KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_CTRL_RIGHT -> 0x11
+        KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_ALT_RIGHT -> 0x12
         KeyEvent.KEYCODE_PAGE_UP -> 0x21
         KeyEvent.KEYCODE_PAGE_DOWN -> 0x22
+        KeyEvent.KEYCODE_MOVE_HOME -> 0x24
+        KeyEvent.KEYCODE_MOVE_END -> 0x23
         KeyEvent.KEYCODE_PLUS, KeyEvent.KEYCODE_EQUALS -> 0xBB
         KeyEvent.KEYCODE_MINUS -> 0xBD
+        KeyEvent.KEYCODE_NUMPAD_ADD -> 0x6B
+        KeyEvent.KEYCODE_NUMPAD_SUBTRACT -> 0x6D
+        KeyEvent.KEYCODE_NUMPAD_2 -> 0x62
+        KeyEvent.KEYCODE_NUMPAD_4 -> 0x64
+        KeyEvent.KEYCODE_NUMPAD_6 -> 0x66
+        KeyEvent.KEYCODE_NUMPAD_8 -> 0x68
         in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12 -> 0x70 + (kc - KeyEvent.KEYCODE_F1)
         in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> 'A'.code + (kc - KeyEvent.KEYCODE_A)
         in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> '0'.code + (kc - KeyEvent.KEYCODE_0)
@@ -1393,7 +1450,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 • ORDER (Flag): Tap once for a single Right-Click order; long-press while a settler is selected to lock continuous orders (emerald ring) so you can tap freely while they move — auto-clears when focus is lost or tapped again
                 • SHIFT (Multi-Select): Tap to arm or hold to add/remove units from selection
                 • ROT (Rotate Arrow): Rotate 3D building before placing (R)
-                • HERO (Sheriff Star): Jump camera to Hero / cycle Heroes (F1)
+                • HERO (Sheriff Star): Jump camera to Hero / cycle Heroes (F2)
 
                 BUILDING PLACEMENT (2-STEP SAFE TOUCH)
                 • Select a building -> drag with 1 finger to position the ghost blueprint (zero accidental placement!)
@@ -1402,8 +1459,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 QUICK MENU (RIGHT EDGE TAB ‹)
                 • Switch View (Classic 4:3 / Wide 16:9 / Full Wide — menus stay unstretched 4:3), Perf Mode (75% GPU scale), Touch Pad, 2-Finger Pan/Orbit, Cam Speed, and FPS counter.
 
-                EXTERNAL MOUSE & KEYBOARD
-                • Full USB/Bluetooth mouse (left/right click, wheel zoom) and keyboard (WASD/Arrows, Space+Drag rotate, R rotate building, B build menu, F1-F6 hotkeys) supported automatically.
+                EXTERNAL MOUSE & KEYBOARD (EXPERIMENTAL)
+                • Basic USB/Bluetooth mouse (left/right click, hover, wheel zoom) and keyboard forwarding (WASD/Arrows, Space+Mouse orbit, R rotate, B build, F2-F6 locate hotkeys).
             """.trimIndent()
 
             AlertDialog.Builder(this)

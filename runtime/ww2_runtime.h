@@ -122,6 +122,10 @@ bool ww2_rtti_inptr_valid(CpuContext* ctx, uint32_t inptr);
 void ww2_rtti_bad_cast(CpuContext* ctx);
 uint32_t ww2_seh_probe_read32(CpuContext* ctx, uint32_t va);
 bool ww2_guest_va_readable_ctx(const CpuContext* ctx, uint32_t va, uint32_t sz);
+void ww2_sim_free_notify(CpuContext* ctx, uint32_t node_va);
+void ww2_sim_process_delete_notifies(CpuContext* ctx, void (*dispatch_fn)(CpuContext*, uint32_t));
+void ww2_sim_clear_all_notifications(CpuContext* ctx);
+void ww2_sim_delete_datablocks(CpuContext* ctx, void (*delete_obj_fn)(CpuContext*));
 
 static inline void guest_save_jump(CpuContext* ctx, GuestJump* site, uint32_t env, uint32_t resume) {
     GuestJump** link = &ctx->jumps;

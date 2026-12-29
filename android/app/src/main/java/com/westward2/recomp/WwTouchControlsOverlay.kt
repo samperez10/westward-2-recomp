@@ -138,7 +138,7 @@ class WwTouchControlsOverlay(
             context = context,
             iconKind = IconKind.HERO,
             label = "HERO",
-            desc = "Locate Hero (F1)",
+            desc = "Locate Hero (F2)",
             onQuickTap = { onHeroTap() }
         )
         btnRotate = NativeActionButton(

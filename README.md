@@ -8,8 +8,8 @@ Native **Android ARM64** port of **Westward II: Heroes of the Frontier** (2008, 
 
 ## Project Status
 
-- **Status:** **Playable — Ongoing Testing (`v1.1.0`)**
-- **What's Working:** Full campaign & towns, combat, saving/loading, all 6 free Sandbox levels, 3D graphics (Classic 4:3, Wide 16:9, Full Wide), music & 3D audio, touch controls, floating soft keyboard, and USB/Bluetooth mouse & keyboard.
+- **Status:** **Playable — Ongoing Testing (`v1.1.1`)**
+- **What's Working:** Full campaign & towns, combat, saving/loading, all 6 free Sandbox levels, 3D graphics (Classic 4:3, Wide 16:9, Full Wide), music & 3D audio, touch controls, floating soft keyboard, and experimental USB/Bluetooth mouse & keyboard forwarding.
 - **Found a Bug?** Please [open an issue](https://github.com/samperez10/westward-2-recomp/issues/new) with your **device model**, **Android version**, **steps to reproduce**, and any trace from the built-in **Crash Report** dialog (if shown).
 
 ---
@@ -29,7 +29,7 @@ Native **Android ARM64** port of **Westward II: Heroes of the Frontier** (2008, 
 - **Sandlot HUD Touch Controls:** Authentic wooden plaques and a **360° Compass Camera Pad** shown only during active gameplay, adapting automatically across all view modes.
 - **2-Step Building Placement & Rotation:** Drag to position blueprints without accidental placement, rotate rotatable buildings via **`ROT`** or the native rotate button, then confirm with **`PLACE`** or **`CANCEL`**.
 - **Right-Edge Quick Menu (`‹`) & Back Tab (`↩`):** Instant access to View Mode, Performance Mode, Touch Pad, 2-Finger Mode (Pan / Orbit), Cam Speed, FPS Counter, Controls & Help, and `ESC` / Back.
-- **Floating Soft Keyboard & External Peripherals:** Floating input bar above the Android keyboard for profile/save names, plus full USB/Bluetooth mouse & keyboard support (`WASD`/Arrows, `Space`+Drag, `R`, `B`, `F1`–`F6`).
+- **Floating Soft Keyboard & External Peripherals:** Floating input bar above the Android keyboard for profile/save names, plus experimental USB/Bluetooth mouse & keyboard forwarding (`WASD`/Arrows, `R`, `B`, `F2`–`F6`, etc. — community testing welcome).
 
 ---
 
@@ -40,7 +40,7 @@ Native **Android ARM64** port of **Westward II: Heroes of the Frontier** (2008, 
 - **2-Finger Drag / Pinch / Quick Tap:** Pan map (or 3D Camera Orbit via Quick Menu), zoom in/out, or Right-Click.
 - **`ORDER` / `PLACE`:** Tap once for a single Right-Click order; **long-press** while a settler is selected to lock continuous orders (emerald ring) until focus is lost or tapped again.
 - **`SHIFT` / `CANCEL`:** Multi-select modifier (or cancel building placement).
-- **`HERO` (`F1`) & `ROT` (`R`):** Jump to Hero, and rotate rotatable buildings (dims automatically for fixed structures).
+- **`HERO` (`F2`) & `ROT` (`R`):** Jump to Hero, and rotate rotatable buildings (dims automatically for fixed structures).
 - **Back (`↩` Tab or System Back):** Close keyboard/drawer, open in-game menu (`ESC`), or exit from the Main Menu.
 
 ---

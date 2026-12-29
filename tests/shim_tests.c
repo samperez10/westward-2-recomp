@@ -599,6 +599,160 @@ static void test_keyboard_mapping(WWProcess* p) {
         CHECK(n == 0u && mem_rd16(p->cpu.mem, out_va) == 0u && d == 0,
               "ToAscii('R', Ctrl+Alt) returns 0 for US-QWERTY");
     }
+
+    // Verify PS/2 scancode encoding in ww_inject_key for F2 (Hero), PageUp/Down, -/=, F12
+    {
+        const struct { uint32_t vk; uint32_t sc; bool ext; } cases[] = {
+            { 0x71u, 0x3Cu, false }, // VK_F2 (Hero)
+            { 0x21u, 0x49u, true  }, // VK_PRIOR (PageUp)
+            { 0x22u, 0x51u, true  }, // VK_NEXT (PageDown)
+            { 0xBDu, 0x0Cu, false }, // VK_OEM_MINUS
+            { 0xBBu, 0x0Du, false }, // VK_OEM_PLUS
+            { 0x7Bu, 0x58u, false }, // VK_F12
+        };
+        WWWinMsg m;
+        while (ww_peek_msg(p, &m, true)) {}
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            ww_inject_key(p, cases[i].vk, true);
+            CHECK(ww_peek_msg(p, &m, true) && m.msg == 0x0100u && m.wparam == cases[i].vk,
+                  "ww_inject_key posts WM_KEYDOWN");
+            uint32_t got_sc = (m.lparam >> 16) & 0xFFu;
+            bool got_ext = ((m.lparam >> 24) & 1u) != 0u;
+            CHECK(got_sc == cases[i].sc && got_ext == cases[i].ext,
+                  "ww_inject_key encodes exact PS/2 scancode & extended bit");
+        }
+    }
+}
+
+static uint32_t g_mock_delete_notify_calls = 0;
+static uint32_t g_mock_delete_notify_fn = 0;
+static uint32_t g_mock_delete_notify_self = 0;
+static void mock_on_delete_notify(CpuContext* ctx, uint32_t fn) {
+    g_mock_delete_notify_calls++;
+    g_mock_delete_notify_fn = fn;
+    g_mock_delete_notify_self = mem_rd32(ctx->mem, ctx->esp + 4u);
+    (void)pop32(ctx); // return address
+    ctx->esp += 4u;   // __thiscall ret 4
+}
+
+static uint32_t g_mock_db_grp_va = 0;
+static uint32_t g_mock_db_deleted = 0;
+static void mock_delete_datablock(CpuContext* ctx) {
+    g_mock_db_deleted++;
+    // Simulate cascading deletion removing 2 items at once when count >= 2
+    uint32_t cnt = mem_rd32(ctx->mem, g_mock_db_grp_va + 0x38u);
+    mem_wr32(ctx->mem, g_mock_db_grp_va + 0x38u, cnt >= 2u ? cnt - 2u : 0u);
+    (void)pop32(ctx);
+}
+
+static void test_sim_shutdown_guards(WWProcess* p) {
+    ww_guest_protect_rw(p, 0x0089d000u, 0x2000u);
+    ww_guest_protect_rw(p, 0x00861000u, 0x1000u);
+    ww_guest_protect_rw(p, 0x007a9000u, 0x1000u);
+    ww_guest_protect_rw(p, 0x00803000u, 0x1000u);
+    mem_wr32(p->cpu.mem, 0x0089ddf8u, 0u); // clear gNotifyFreeList
+
+    // Synthetic valid RTTI vtable (0x007a975c) with onDeleteNotify (+0x34) = 0x004e0123
+    uint32_t fake_vt  = 0x007a975cu;
+    uint32_t fake_col = 0x00803504u;
+    uint32_t fake_chd = 0x00803518u;
+    uint32_t fake_td  = 0x00860a3cu;
+    mem_wr32(p->cpu.mem, fake_vt - 4u, fake_col);
+    mem_wr32(p->cpu.mem, fake_vt + 0x34u, 0x004e0123u);
+    mem_wr32(p->cpu.mem, fake_col + 0u, 0u);
+    mem_wr32(p->cpu.mem, fake_col + 4u, 0u);
+    mem_wr32(p->cpu.mem, fake_col + 8u, 0u);
+    mem_wr32(p->cpu.mem, fake_col + 12u, fake_td);
+    mem_wr32(p->cpu.mem, fake_col + 16u, fake_chd);
+
+    // 1. Exact reproduction of v1.1.0 ExitGameGui crash: freed subscriber (*obj == 0xFFFFFFFF)
+    //    followed by a valid subscriber AND a SimObjectPtr clear node!
+    uint32_t self_obj  = ww_heap_alloc(p, 0x40, true);
+    uint32_t dead_sub  = ww_heap_alloc(p, 0x40, true);
+    uint32_t live_sub  = ww_heap_alloc(p, 0x40, true);
+    uint32_t ptr_slot  = ww_heap_alloc(p, 0x10, true);
+    uint32_t n_dead    = ww_heap_alloc(p, 0x10, true);
+    uint32_t n_live    = ww_heap_alloc(p, 0x10, true);
+    uint32_t n_ptr     = ww_heap_alloc(p, 0x10, true);
+    uint32_t n_back    = ww_heap_alloc(p, 0x10, true);
+
+    mem_wr32(p->cpu.mem, dead_sub, 0xFFFFFFFFu); // exact freed vtable from crash report!
+    mem_wr32(p->cpu.mem, live_sub, fake_vt);
+    mem_wr32(p->cpu.mem, ptr_slot, self_obj);
+
+    // live_sub's ClearNotify back-link pointing to self_obj
+    mem_wr32(p->cpu.mem, n_back + 0u, 0u); // ClearNotify
+    mem_wr32(p->cpu.mem, n_back + 4u, self_obj);
+    mem_wr32(p->cpu.mem, n_back + 8u, 0u);
+    mem_wr32(p->cpu.mem, live_sub + 0x1cu, n_back);
+
+    // self_obj->mNotifyList: n_dead -> n_live -> n_ptr
+    mem_wr32(p->cpu.mem, n_dead + 0u, 1u); // DeleteNotify -> dead_sub
+    mem_wr32(p->cpu.mem, n_dead + 4u, dead_sub);
+    mem_wr32(p->cpu.mem, n_dead + 8u, n_live);
+    mem_wr32(p->cpu.mem, n_live + 0u, 1u); // DeleteNotify -> live_sub
+    mem_wr32(p->cpu.mem, n_live + 4u, live_sub);
+    mem_wr32(p->cpu.mem, n_live + 8u, n_ptr);
+    mem_wr32(p->cpu.mem, n_ptr  + 0u, 2u); // SimObjectPtr clear
+    mem_wr32(p->cpu.mem, n_ptr  + 4u, ptr_slot);
+    mem_wr32(p->cpu.mem, n_ptr  + 8u, 0u);
+    mem_wr32(p->cpu.mem, self_obj + 0x1cu, n_dead);
+
+    g_mock_delete_notify_calls = 0;
+    g_mock_delete_notify_fn = 0;
+    g_mock_delete_notify_self = 0;
+    p->cpu.ecx = self_obj;
+    ww2_sim_process_delete_notifies(&p->cpu, mock_on_delete_notify);
+    CHECK(mem_rd32(p->cpu.mem, self_obj + 0x1cu) == 0u, "processDeleteNotifies drains mNotifyList");
+    CHECK(g_mock_delete_notify_calls == 1u && g_mock_delete_notify_fn == 0x004e0123u &&
+          g_mock_delete_notify_self == self_obj,
+          "processDeleteNotifies skips 0xFFFFFFFF freed subscriber and dispatches valid subscriber");
+    CHECK(mem_rd32(p->cpu.mem, ptr_slot) == 0u, "processDeleteNotifies clears SimObjectPtr slot");
+    CHECK(mem_rd32(p->cpu.mem, live_sub + 0x1cu) == 0u, "processDeleteNotifies unlinks back-link");
+    CHECK(mem_rd32(p->cpu.mem, n_dead) == 3u && mem_rd32(p->cpu.mem, n_back) == 3u,
+          "processDeleteNotifies recycles dead and back-link notify nodes");
+
+    // 2. freeNotify(NULL) is a safe no-op
+    uint32_t fl_before = mem_rd32(p->cpu.mem, 0x0089ddf8u);
+    ww2_sim_free_notify(&p->cpu, 0u);
+    CHECK(mem_rd32(p->cpu.mem, 0x0089ddf8u) == fl_before, "freeNotify(NULL) is a safe no-op");
+
+    // 3. clearAllNotifications handles freed target (*target == 0xFFFFFFFF) & missing back-link (no NULL deref!)
+    uint32_t clr_obj = ww_heap_alloc(p, 0x40, true);
+    uint32_t n_c1    = ww_heap_alloc(p, 0x10, true);
+    uint32_t n_c2    = ww_heap_alloc(p, 0x10, true);
+    mem_wr32(p->cpu.mem, n_c1 + 0u, 0u); // ClearNotify -> dead_sub
+    mem_wr32(p->cpu.mem, n_c1 + 4u, dead_sub);
+    mem_wr32(p->cpu.mem, n_c1 + 8u, n_c2);
+    mem_wr32(p->cpu.mem, n_c2 + 0u, 0u); // ClearNotify -> live_sub (empty list -> missing back-link!)
+    mem_wr32(p->cpu.mem, n_c2 + 4u, live_sub);
+    mem_wr32(p->cpu.mem, n_c2 + 8u, 0u);
+    mem_wr32(p->cpu.mem, clr_obj + 0x1cu, n_c1);
+    p->cpu.ecx = clr_obj;
+    ww2_sim_clear_all_notifications(&p->cpu);
+    CHECK(mem_rd32(p->cpu.mem, clr_obj + 0x1cu) == 0u &&
+          mem_rd32(p->cpu.mem, n_c1) == 3u && mem_rd32(p->cpu.mem, n_c2) == 3u,
+          "clearAllNotifications survives freed target and missing back-link without NULL deref");
+
+    // 4. deleteDataBlocks tail-pop loop handles cascading deletes and stale tail pointers cleanly
+    uint32_t grp = ww_heap_alloc(p, 0x50, true);
+    uint32_t arr = ww_heap_alloc(p, 0x20, true);
+    mem_wr32(p->cpu.mem, arr + 0u, live_sub);
+    mem_wr32(p->cpu.mem, arr + 4u, live_sub);
+    mem_wr32(p->cpu.mem, arr + 8u, dead_sub); // stale tail object (*dead_sub == 0xFFFFFFFF)
+    mem_wr32(p->cpu.mem, grp + 0x38u, 3u);
+    mem_wr32(p->cpu.mem, grp + 0x40u, arr);
+    mem_wr32(p->cpu.mem, 0x0089e710u, grp);
+    mem_wr32(p->cpu.mem, 0x0089ddfcu, 99u);
+    mem_wr32(p->cpu.mem, 0x00861998u, 1u);
+    g_mock_db_grp_va = grp;
+    g_mock_db_deleted = 0;
+    ww2_sim_delete_datablocks(&p->cpu, mock_delete_datablock);
+    CHECK(mem_rd32(p->cpu.mem, grp + 0x38u) == 0u && g_mock_db_deleted == 1u,
+          "deleteDataBlocks skips stale tail entry and handles cascading 2-for-1 deletion safely");
+    CHECK(mem_rd32(p->cpu.mem, 0x0089ddfcu) == 0u && mem_rd32(p->cpu.mem, 0x00861998u) == 3u,
+          "deleteDataBlocks sets exact epilogue globals (0x89ddfc=0, 0x861998=3)");
+    mem_wr32(p->cpu.mem, 0x0089e710u, 0u);
 }
 
 int main(void) {
@@ -624,6 +778,7 @@ int main(void) {
     test_gl_and_al_abi(p);
     test_hooks_gate(p);
     test_keyboard_mapping(p);
+    test_sim_shutdown_guards(p);
 
     ww_process_shutdown(p);
     free(p);
