@@ -6,16 +6,24 @@
  *   - Canvas+0x38: int32_t mObjectList.size() (sub_5837f0)
  *   - Canvas+0x40: SimObject** mObjectList.address() (sub_5837f0)
  *   - Canvas+0xfd: uint8_t mShowCursor (sub_582660 / sub_582670)
+ *   - Obj+0x04   : SimGroup* mGroup / parent control (sub_584690 / sub_584700)
  *   - Obj+0x08   : const char* SimObject::mObjectName (sub_4e1bf0)
  *   - Ctrl+0xa8  : GuiControl* mFirstResponder (sub_585d00)
  *   - 0x007ca0c4 : GuiTextEditCtrl vtable (getClassRep -> 0x005a2fa0)
+ *   - Edit+0x4e8 : StringBuffer mTextBuffer.mElementCount (incl. NUL) (sub_5a4120)
+ *   - Edit+0x4f0 : UTF16* StringBuffer::mBuffer.mArray (sub_4f0a70 / sub_4f0a90)
+ *   - 0x0088ba38 : SimObjectPtr<SceneObject> PlayGui attached building ghost (sub_4a8d60)
  *   - 0x0088b841 : uint8_t SLControl::Shift (sub_4a8e50)
  *   - 0x008ec3d8 : float MoveManager::mForwardAction ($mvForwardAction)
  *   - 0x008ec3dc : float MoveManager::mBackwardAction ($mvBackwardAction)
  *   - 0x008ec3e8 : float MoveManager::mLeftAction ($mvLeftAction)
  *   - 0x008ec3ec : float MoveManager::mRightAction ($mvRightAction)
+ *   - 0x00991834 : Point2I Platform::windowSize (w, h) (sub_601530 / sub_601540)
+ *   - Play+0x1dc : float PlayGui::mForceFOV in degrees (sub_4a6b00 @ 0x4a70c5)
+ *   - Play+0x1f0 : float PlayGui::mLastCameraQuery.fov in radians (sub_4a6b00 @ 0x4a70bb)
  */
 #include "ww2_host.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,11 +31,14 @@
 #define WW2_VA_CANVAS_PTR         0x008f3a08u
 #define WW2_VA_GUITEXTEDIT_VTABLE 0x007ca0c4u
 #define WW2_VA_SLTEXTEDIT_VTABLE  0x007a6154u
+#define WW2_VA_ATTACHED_OBJ       0x0088ba38u
 #define WW2_VA_SLCONTROL_SHIFT    0x0088b841u
 #define WW2_VA_MV_FORWARD         0x008ec3d8u
 #define WW2_VA_MV_BACKWARD        0x008ec3dcu
 #define WW2_VA_MV_LEFT            0x008ec3e8u
 #define WW2_VA_MV_RIGHT           0x008ec3ecu
+#define WW2_VA_WINDOW_W           0x00991834u
+#define WW2_VA_WINDOW_H           0x00991838u
 
 static inline bool va_readable(uint32_t va, uint32_t sz) {
     if (va == 0u || va + sz < va) return false;
@@ -76,6 +87,9 @@ static uint64_t g_cam_step_frame = (uint64_t)-1;
 static char g_last_canvas_summary[256] = "";
 static bool g_trace_gui_checked = false;
 static bool g_trace_gui = false;
+static float g_base_play_fov_rad = 0.0f;
+static uint32_t g_wide_play_va = 0u;
+static int32_t g_wide_applied_w = 0;
 
 void ww2_hooks_reset(void) {
     g_pad_was_active = false;
@@ -83,6 +97,9 @@ void ww2_hooks_reset(void) {
     g_cam_cur_y = 0.0f;
     g_cam_step_frame = (uint64_t)-1;
     g_last_canvas_summary[0] = '\0';
+    g_base_play_fov_rad = 0.0f;
+    g_wide_play_va = 0u;
+    g_wide_applied_w = 0;
 }
 
 /* Smoothly apply the 360-degree analog camera pad directly to Torque's MoveManager
@@ -146,14 +163,129 @@ void ww2_hooks_apply_camera_pad(WWProcess* p) {
     }
 }
 
+/* Compute true global 1024x768 (or wide) screen-space coordinates of a GuiControl
+ * by walking its SimObject::mGroup (+0x04) parent chain up to Canvas. */
+static void compute_ctrl_global_rect(WWProcess* p, uint32_t ctrl_va, uint32_t canvas_va,
+                                     int32_t* ox, int32_t* oy, int32_t* ow, int32_t* oh) {
+    uint8_t* mem = p->cpu.mem;
+    int32_t gx = (int32_t)mem_rd32(mem, ctrl_va + 0x78u);
+    int32_t gy = (int32_t)mem_rd32(mem, ctrl_va + 0x7cu);
+    int32_t gw = (int32_t)mem_rd32(mem, ctrl_va + 0x80u);
+    int32_t gh = (int32_t)mem_rd32(mem, ctrl_va + 0x84u);
+    uint32_t cur = mem_rd32(mem, ctrl_va + 0x04u);
+    for (int depth = 0; depth < 16 && cur != 0u && cur != canvas_va; depth++) {
+        if (!va_readable(cur, 0x88u)) break;
+        gx += (int32_t)mem_rd32(mem, cur + 0x78u);
+        gy += (int32_t)mem_rd32(mem, cur + 0x7cu);
+        cur = mem_rd32(mem, cur + 0x04u);
+    }
+    *ox = gx; *oy = gy; *ow = gw; *oh = gh;
+}
+
+/* Extract live ASCII/UTF-8 text from Torque's GuiTextEditCtrl StringBuffer (+0x4e8/+0x4f0). */
+static void read_text_edit_buffer(WWProcess* p, uint32_t ctrl_va, char* out, size_t cap) {
+    out[0] = '\0';
+    if (!va_readable(ctrl_va, 0x4f4u)) return;
+    uint8_t* mem = p->cpu.mem;
+    int32_t count = (int32_t)mem_rd32(mem, ctrl_va + 0x4e8u);
+    uint32_t buf_va = mem_rd32(mem, ctrl_va + 0x4f0u);
+    if (count <= 1 || count > 1024 || !va_readable(buf_va, (uint32_t)count * 2u)) return;
+    size_t pos = 0;
+    for (int32_t i = 0; i < count - 1 && pos + 1 < cap; i++) {
+        uint16_t ch = mem_rd16(mem, buf_va + (uint32_t)i * 2u);
+        if (ch == 0u) break;
+        if (ch >= 0x20u && ch < 0x7Fu) {
+            out[pos++] = (char)ch;
+        }
+    }
+    out[pos] = '\0';
+}
+
+/* Dynamically switch between crisp 4:3 (1024x768) in all menus and true Hor+ widescreen
+ * (e.g. 1366x768) while PlayGui is the active root screen, with zero stretching and zero
+ * texture reloads. Runs right before GuiCanvas::renderFrame (0x00581d70) so Canvas::checkBounds
+ * (sub_583a10) resizes PlayGui + PlayHUD on the very same frame! */
+static void ww2_hooks_sync_widescreen(WWProcess* p, uint32_t canvas_va) {
+    uint8_t* mem = p->cpu.mem;
+    int target_w = atomic_load(&p->wide_game_w);
+    if (target_w < 1024) target_w = 1024;
+    if (target_w > 1600) target_w = 1600;
+    target_w &= ~1; // keep even pixel width
+
+    bool on_play_root = false;
+    uint32_t root_va = 0u;
+    int32_t count = (int32_t)mem_rd32(mem, canvas_va + 0x38u);
+    uint32_t list_va = mem_rd32(mem, canvas_va + 0x40u);
+    if (count > 0 && count <= 32 && va_readable(list_va, 4u)) {
+        root_va = mem_rd32(mem, list_va);
+        char rname[64] = "";
+        if (read_sim_name(p, root_va, rname, sizeof(rname)) && strcmp(rname, "PlayGui") == 0) {
+            on_play_root = true;
+        }
+    }
+
+    int desired_w = (on_play_root && target_w > 1024) ? target_w : 1024;
+    int32_t cur_win_w = (int32_t)mem_rd32(mem, WW2_VA_WINDOW_W);
+    int32_t cur_win_h = (int32_t)mem_rd32(mem, WW2_VA_WINDOW_H);
+
+    // Only activate once Torque has initialized its normal 1024x768 window
+    if (cur_win_h < 480) return;
+
+    if (on_play_root && desired_w > 1024 && va_readable(root_va, 0x1f8u)) {
+        if (g_wide_play_va != root_va) {
+            g_wide_play_va = root_va;
+            g_base_play_fov_rad = 0.0f;
+        }
+        float cur_force_fov = mem_rd_f32(mem, root_va + 0x1dcu);
+        float last_fov_rad  = mem_rd_f32(mem, root_va + 0x1f0u);
+        // Capture base 4:3 FOV on first PlayGui frame before we write mForceFOV
+        if (g_base_play_fov_rad <= 0.05f && cur_force_fov == 0.0f &&
+            last_fov_rad > 0.1f && last_fov_rad < 2.8f) {
+            g_base_play_fov_rad = last_fov_rad;
+        }
+        // Only widen once base FOV is captured (or fallback 45 deg = 0.7854 rad after frame 2)
+        float base_rad = g_base_play_fov_rad;
+        if (base_rad > 0.1f) {
+            if (cur_win_w != desired_w) {
+                mem_wr32(mem, WW2_VA_WINDOW_W, (uint32_t)desired_w);
+                mem_wr32(mem, WW2_VA_WINDOW_H, (uint32_t)cur_win_h);
+                p->screen_w = desired_w;
+                p->screen_h = cur_win_h;
+                g_wide_applied_w = desired_w;
+            }
+            double ratio = ((double)desired_w / (double)cur_win_h) / (4.0 / 3.0);
+            double wide_rad = 2.0 * atan(tan((double)base_rad * 0.5) * ratio);
+            float wide_deg = (float)(wide_rad * (180.0 / 3.14159265358979323846));
+            if (wide_deg > 10.0f && wide_deg < 135.0f) {
+                mem_wr_f32(mem, root_va + 0x1dcu, wide_deg);
+            }
+        }
+    } else {
+        // Non-PlayGui screen (or Classic 4:3 selected): keep crisp unstretched 1024x768
+        if (on_play_root && va_readable(root_va, 0x1e0u) && g_wide_applied_w > 1024) {
+            mem_wr_f32(mem, root_va + 0x1dcu, 0.0f);
+        }
+        if (g_wide_applied_w > 1024 || cur_win_w != 1024) {
+            if (cur_win_w > 1024 && desired_w == 1024) {
+                mem_wr32(mem, WW2_VA_WINDOW_W, 1024u);
+                mem_wr32(mem, WW2_VA_WINDOW_H, 768u);
+                p->screen_w = 1024;
+                p->screen_h = 768;
+            }
+            g_wide_applied_w = 1024;
+        }
+    }
+}
+
 /* Called right before GuiCanvas::renderFrame (0x00581d70) so Torque never draws
  * a stray software arrow/glove cursor on Frame 1 or after script showCursor(true)
- * calls when running in pure touch mode. */
+ * calls when running in pure touch mode, AND dynamically switches 4:3 <-> Hor+ 16:9. */
 void ww2_hooks_pre_render(WWProcess* p) {
     if (!p || !p->cpu.mem) return;
     uint8_t* mem = p->cpu.mem;
     uint32_t canvas_va = mem_rd32(mem, WW2_VA_CANVAS_PTR);
     if (!va_readable(canvas_va, 0x104u)) return;
+    ww2_hooks_sync_widescreen(p, canvas_va);
     if (p->touch_mode && !p->hw_mouse_active) {
         mem_wr8(mem, canvas_va + 0xfdu, 0u);
     } else if (p->hw_mouse_active) {
@@ -227,13 +359,12 @@ void ww2_hooks_tick(WWProcess* p) {
     if (is_text_edit_ctrl(p, resp)) {
         p->ime_visible = true;
         p->ime_box_va = resp;
-        p->ime_x = (int32_t)mem_rd32(mem, resp + 0x78u);
-        p->ime_y = (int32_t)mem_rd32(mem, resp + 0x7cu);
-        p->ime_w = (int32_t)mem_rd32(mem, resp + 0x80u);
-        p->ime_h = (int32_t)mem_rd32(mem, resp + 0x84u);
+        compute_ctrl_global_rect(p, resp, canvas_va, &p->ime_x, &p->ime_y, &p->ime_w, &p->ime_h);
+        read_text_edit_buffer(p, resp, p->ime_text, sizeof(p->ime_text));
     } else {
         p->ime_visible = false;
         p->ime_box_va = 0;
+        p->ime_text[0] = '\0';
     }
 
     // 3. Strict Gameplay-Only Touch Gate:
@@ -241,6 +372,10 @@ void ww2_hooks_tick(WWProcess* p) {
     //    menu may be open AND no text box may be focused.
     bool in_play = (strcmp(root_name, "PlayGui") == 0) && !has_modal && !p->ime_visible;
     p->in_gameplay_gui = in_play;
+    // Detect active 3D building/tool blueprint attached to cursor (PlayGui::attachObject -> 0x0088ba38)
+    uint32_t attached_va = va_readable(WW2_VA_ATTACHED_OBJ, 4u)
+        ? mem_rd32(mem, WW2_VA_ATTACHED_OBJ) : 0u;
+    p->placing_building = in_play && (attached_va != 0u);
     if (in_play) {
         p->last_gameplay_frame = p->frame_count;
     } else {

@@ -87,10 +87,14 @@ class WwTouchControlsOverlay(
     private val onShiftModeChanged: (armed: Boolean, held: Boolean) -> Unit,
     private val onOrderModeChanged: (armed: Boolean, held: Boolean) -> Unit,
     private val onRotateTap: () -> Unit,
-    private val onHeroTap: () -> Unit
+    private val onHeroTap: () -> Unit,
+    private val onPlaceConfirmTap: () -> Unit = {},
+    private val onPlaceCancelTap: () -> Unit = {}
 ) : FrameLayout(context) {
 
     private var aspectFill = false
+    private var gameAspectRatio = 4f / 3f
+    private var placingBuilding = false
     private val cameraPad: CompassPadView
     private val rightGrid: LinearLayout
     private val btnHero: IconActionButton
@@ -191,9 +195,38 @@ class WwTouchControlsOverlay(
         clipToPadding = false
     }
 
-    fun updateLayoutForAspect(fill: Boolean) {
+    fun updateLayoutForAspect(fill: Boolean, gameAspect: Float = 4f / 3f) {
         aspectFill = fill
+        gameAspectRatio = gameAspect.coerceIn(1.2f, 2.2f)
         applyAlignedLayout(width, height)
+    }
+
+    fun setPlacingBuilding(placing: Boolean) {
+        if (placingBuilding == placing) return
+        placingBuilding = placing
+        if (placing) {
+            btnOrder.setContextualAction(
+                icon = IconKind.PLACE,
+                text = "PLACE",
+                bgColor = WwUiTokens.accentFill,
+                borderColor = WwUiTokens.accentBorder,
+                inkColor = WwUiTokens.inkArmed,
+                onTap = { onPlaceConfirmTap() }
+            )
+            btnShift.setContextualAction(
+                icon = IconKind.CANCEL,
+                text = "CANCEL",
+                bgColor = WwUiTokens.destructiveBg,
+                borderColor = WwUiTokens.borderStructure,
+                inkColor = WwUiTokens.inkPrimary,
+                onTap = { onPlaceCancelTap() }
+            )
+            btnRotate.setHighlighted(true)
+        } else {
+            btnOrder.clearContextualAction()
+            btnShift.clearContextualAction()
+            btnRotate.setHighlighted(false)
+        }
     }
 
     fun disarmShiftIfOneShot() {
@@ -220,7 +253,7 @@ class WwTouchControlsOverlay(
     private fun applyAlignedLayout(vw: Int, vh: Int) {
         if (vw <= 0 || vh <= 0) return
 
-        val gameW = min(vw.toFloat(), vh * (4f / 3f))
+        val gameW = min(vw.toFloat(), vh * gameAspectRatio)
         val sideMarginPx = if (aspectFill) 0f else (vw - gameW) * 0.5f
         val inPillarbox = !aspectFill && sideMarginPx >= dp(104f)
 
@@ -280,7 +313,7 @@ class WwTouchControlsOverlay(
         requestLayout()
     }
 
-    private enum class IconKind { HERO, ROTATE, SHIFT, ORDER }
+    private enum class IconKind { HERO, ROTATE, SHIFT, ORDER, PLACE, CANCEL }
 
     /**
      * Frontier-wood & brass 360-degree analog compass camera pad.
@@ -581,6 +614,24 @@ class WwTouchControlsOverlay(
                         canvas.drawPath(path, strokePaint)
                     }
                 }
+
+                IconKind.PLACE -> {
+                    // Bold checkmark for confirming 3D building placement
+                    strokePaint.strokeWidth = 2.6f * density
+                    path.reset()
+                    path.moveTo(cx - r * 0.66f, cy + r * 0.04f)
+                    path.lineTo(cx - r * 0.14f, cy + r * 0.54f)
+                    path.lineTo(cx + r * 0.72f, cy - r * 0.48f)
+                    canvas.drawPath(path, strokePaint)
+                }
+
+                IconKind.CANCEL -> {
+                    // Clean X cross for cancelling building placement
+                    strokePaint.strokeWidth = 2.4f * density
+                    val arm = r * 0.56f
+                    canvas.drawLine(cx - arm, cy - arm, cx + arm, cy + arm, strokePaint)
+                    canvas.drawLine(cx + arm, cy - arm, cx - arm, cy + arm, strokePaint)
+                }
             }
         }
     }
@@ -597,6 +648,19 @@ class WwTouchControlsOverlay(
         private var armed = false
         private var held = false
         private var downMs = 0L
+
+        // Optional contextual one-tap override (used for PLACE / CANCEL during building placement)
+        private var ctxIcon: IconKind? = null
+        private var ctxLabel: String? = null
+        private var ctxBgColor: Int = 0
+        private var ctxBorderColor: Int = 0
+        private var ctxInkColor: Int = 0
+        private var ctxOnTap: (() -> Unit)? = null
+        private var ctxPressed = false
+        private val ctxFillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val ctxBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE; strokeWidth = 2.4f * resources.displayMetrics.density
+        }
 
         private val d = resources.displayMetrics.density
         private val outerRect = RectF()
@@ -630,7 +694,45 @@ class WwTouchControlsOverlay(
         }
 
         fun refreshAlpha() {
-            alpha = if (armed || held) 1.0f else idleAlpha
+            alpha = if (ctxIcon != null || armed || held) 1.0f else idleAlpha
+        }
+
+        fun setContextualAction(
+            icon: IconKind,
+            text: String,
+            bgColor: Int,
+            borderColor: Int,
+            inkColor: Int,
+            onTap: () -> Unit
+        ) {
+            if (armed || held) {
+                armed = false
+                held = false
+                onModeChanged(false, false)
+            }
+            ctxIcon = icon
+            ctxLabel = text
+            ctxBgColor = bgColor
+            ctxBorderColor = borderColor
+            ctxInkColor = inkColor
+            ctxOnTap = onTap
+            ctxPressed = false
+            ctxFillPaint.color = bgColor
+            ctxBorderPaint.color = borderColor
+            contentDescription = text
+            refreshAlpha()
+            invalidate()
+        }
+
+        fun clearContextualAction() {
+            ctxIcon = null
+            ctxLabel = null
+            ctxOnTap = null
+            ctxPressed = false
+            contentDescription = label
+            animatePressScale(false)
+            refreshAlpha()
+            invalidate()
         }
 
         fun disarmIfOneShot() {
@@ -645,6 +747,7 @@ class WwTouchControlsOverlay(
         fun reset() {
             armed = false
             held = false
+            ctxPressed = false
             animatePressScale(false)
             onModeChanged(false, false)
             refreshAlpha()
@@ -652,6 +755,32 @@ class WwTouchControlsOverlay(
         }
 
         override fun onTouchEvent(ev: MotionEvent): Boolean {
+            if (ctxIcon != null) {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downMs = ev.eventTime
+                        ctxPressed = true
+                        animatePressScale(true)
+                        invalidate()
+                        return true
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        val dt = ev.eventTime - downMs
+                        ctxPressed = false
+                        animatePressScale(false)
+                        if (dt < 400L) ctxOnTap?.invoke()
+                        invalidate()
+                        return true
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        ctxPressed = false
+                        animatePressScale(false)
+                        invalidate()
+                        return true
+                    }
+                }
+                return true
+            }
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downMs = ev.eventTime
@@ -694,6 +823,31 @@ class WwTouchControlsOverlay(
             val outerR = 14f * d
             val inset = 3f * d
             val innerR = (outerR - inset).coerceAtLeast(4f)
+            val cIcon = ctxIcon
+            if (cIcon != null) {
+                shadowRect.set(pad, pad + 2f * d, w - pad, h - pad + 2f * d)
+                canvas.drawRoundRect(shadowRect, outerR, outerR, shadowPaint)
+                outerRect.set(pad, pad, w - pad, h - pad)
+                canvas.drawRoundRect(outerRect, outerR, outerR, ctxFillPaint)
+                canvas.drawRoundRect(outerRect, outerR, outerR, ctxBorderPaint)
+                VectorIcons.draw(
+                    canvas = canvas,
+                    kind = cIcon,
+                    cx = w * 0.5f,
+                    cy = h * 0.39f,
+                    size = h * 0.38f,
+                    ink = ctxInkColor,
+                    filled = true,
+                    density = d,
+                    strokePaint = iconStroke,
+                    fillPaint = iconFill
+                )
+                labelPaint.color = ctxInkColor
+                labelPaint.textSize = (h * 0.165f).coerceAtLeast(8.5f * d)
+                val ty = h * 0.79f - (labelPaint.descent() + labelPaint.ascent()) * 0.5f
+                canvas.drawText(ctxLabel ?: "", w * 0.5f, ty, labelPaint)
+                return
+            }
             val lit = armed || held
 
             shadowRect.set(pad, pad + 2f * d, w - pad, h - pad + 2f * d)
@@ -741,6 +895,7 @@ class WwTouchControlsOverlay(
 
         var idleAlpha: Float = 0.90f
         private var pressed = false
+        private var highlighted = false
         private var downMs = 0L
 
         private val d = resources.displayMetrics.density
@@ -771,10 +926,17 @@ class WwTouchControlsOverlay(
             contentDescription = desc
         }
 
+        fun setHighlighted(on: Boolean) {
+            if (highlighted == on) return
+            highlighted = on
+            alpha = if (on || pressed) 1.0f else idleAlpha
+            invalidate()
+        }
+
         fun reset() {
             pressed = false
             animatePressScale(false)
-            alpha = idleAlpha
+            alpha = if (highlighted) 1.0f else idleAlpha
             invalidate()
         }
 
@@ -821,9 +983,9 @@ class WwTouchControlsOverlay(
             canvas.drawRoundRect(outerRect, outerR, outerR, if (pressed) fillPressed else fillIdle)
             innerRect.set(pad + inset, pad + inset, w - pad - inset, h - pad - inset)
             canvas.drawRoundRect(innerRect, innerR, innerR, bevelPaint)
-            canvas.drawRoundRect(outerRect, outerR, outerR, if (pressed) borderPressed else borderIdle)
+            canvas.drawRoundRect(outerRect, outerR, outerR, if (pressed || highlighted) borderPressed else borderIdle)
 
-            val ink = if (pressed) WwUiTokens.accentBorder else WwUiTokens.inkPrimary
+            val ink = if (pressed || highlighted) WwUiTokens.accentBorder else WwUiTokens.inkPrimary
             VectorIcons.draw(
                 canvas = canvas,
                 kind = iconKind,

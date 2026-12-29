@@ -220,8 +220,12 @@ bool ww2_win32_ext_call(WWProcess* p, const char* sym) {
         static const struct { uint32_t w, h, bpp; } kModes[] = {
             { 800u,  600u, 32u },
             { 1024u, 768u, 32u },
+            { 1280u, 768u, 32u },
+            { 1366u, 768u, 32u },
             { 800u,  600u, 16u },
             { 1024u, 768u, 16u },
+            { 1280u, 768u, 16u },
+            { 1366u, 768u, 16u },
         };
         uint32_t idx = 0;
         if (mode == 0xFFFFFFFFu || mode == 0xFFFFFFFEu) {

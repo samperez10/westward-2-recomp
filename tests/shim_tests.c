@@ -179,9 +179,11 @@ static void test_hooks_gate(WWProcess* p) {
     memcpy(p->cpu.mem + name_play, "PlayGui", 8);
     memcpy(p->cpu.mem + name_dlg,  "GameMenuGui", 12);
 
-    // Protect 0x008f3000..0x008f4000 and 0x008ec000..0x008ed000 for test globals
+    // Protect 0x008f3000, 0x008ec000, 0x0088b000, and 0x00991000 for test globals
     ww_guest_protect_rw(p, 0x008f3000u, 0x1000u);
     ww_guest_protect_rw(p, 0x008ec000u, 0x1000u);
+    ww_guest_protect_rw(p, 0x0088b000u, 0x1000u);
+    ww_guest_protect_rw(p, 0x00991000u, 0x1000u);
     mem_wr32(p->cpu.mem, 0x008f3a08u, canvas_va);
     mem_wr32(p->cpu.mem, canvas_va + 0x40u, list_va);
     mem_wr32(p->cpu.mem, list_va + 0u, root_va);
@@ -227,6 +229,71 @@ static void test_hooks_gate(WWProcess* p) {
     }
     CHECK(mem_rd_f32(p->cpu.mem, 0x008ec3d8u) == 0.0f && mem_rd_f32(p->cpu.mem, 0x008ec3ecu) == 0.0f,
           "Releasing analog pad damps MoveManager floats to zero");
+
+    // Case 5: Building placement detection (0x0088ba38) + finger-lift center-park guard
+    p->touch_mode = true;
+    p->hw_mouse_active = false;
+    mem_wr32(p->cpu.mem, 0x0088ba38u, 0x12345678u);
+    ww2_hooks_tick(p);
+    CHECK((ww_get_ui_state(p) & WW_STATE_PLACING_BLDG) != 0u, "Attached building sets WW_STATE_PLACING_BLDG");
+    ww_inject_mouse_move(p, 200, 300, false);
+    CHECK(p->mouse_x == 200 && p->mouse_y == 300, "Finger lift preserves ghost coords during placement");
+
+    mem_wr32(p->cpu.mem, 0x0088ba38u, 0u);
+    ww2_hooks_tick(p);
+    CHECK((ww_get_ui_state(p) & WW_STATE_PLACING_BLDG) == 0u, "Cleared building clears WW_STATE_PLACING_BLDG");
+    ww_inject_mouse_move(p, 0, 300, false);
+    CHECK(p->mouse_x == p->screen_w / 2 && p->mouse_y == p->screen_h / 2,
+          "Finger lift parks idle touch cursor at center when not placing");
+
+    // Case 6: GuiTextEditCtrl global rect parent-walk (+0x04) & UTF-16 StringBuffer (+0x4e8/+0x4f0)
+    uint32_t panel_va = ww_heap_alloc(p, 0x100, true);
+    uint32_t edit_va  = ww_heap_alloc(p, 0x580, true);
+    uint32_t u16_va   = ww_heap_alloc(p, 32, true);
+    mem_wr32(p->cpu.mem, panel_va + 0x04u, canvas_va);
+    mem_wr32(p->cpu.mem, panel_va + 0x78u, 150u);
+    mem_wr32(p->cpu.mem, panel_va + 0x7cu, 100u);
+    mem_wr32(p->cpu.mem, edit_va + 0x00u, 0x007ca0c4u); // GuiTextEditCtrl vtable
+    mem_wr32(p->cpu.mem, edit_va + 0x04u, panel_va);
+    mem_wr32(p->cpu.mem, edit_va + 0x78u, 210u);
+    mem_wr32(p->cpu.mem, edit_va + 0x7cu, 265u);
+    mem_wr32(p->cpu.mem, edit_va + 0x80u, 296u);
+    mem_wr32(p->cpu.mem, edit_va + 0x84u, 30u);
+    mem_wr16(p->cpu.mem, u16_va + 0u, 'H');
+    mem_wr16(p->cpu.mem, u16_va + 2u, 'e');
+    mem_wr16(p->cpu.mem, u16_va + 4u, 'r');
+    mem_wr16(p->cpu.mem, u16_va + 6u, 'o');
+    mem_wr16(p->cpu.mem, u16_va + 8u, 0u);
+    mem_wr32(p->cpu.mem, edit_va + 0x4e8u, 5u);
+    mem_wr32(p->cpu.mem, edit_va + 0x4f0u, u16_va);
+    mem_wr32(p->cpu.mem, canvas_va + 0xa8u, edit_va);
+    ww2_hooks_tick(p);
+    CHECK(p->ime_visible && p->ime_x == 360 && p->ime_y == 365 && p->ime_w == 296 && p->ime_h == 30,
+          "GuiTextEditCtrl parent-chain global screen rect");
+    CHECK(strcmp(p->ime_text, "Hero") == 0, "GuiTextEditCtrl UTF-16 StringBuffer extraction");
+    mem_wr32(p->cpu.mem, canvas_va + 0xa8u, 0u);
+
+    // Case 7: In-game-only Hor+ widescreen switch (PlayGui -> 1366x768, MainMenuGui -> 1024x768)
+    uint32_t wide_play = ww_heap_alloc(p, 0x220, true);
+    mem_wr32(p->cpu.mem, wide_play + 0x08u, name_play);
+    mem_wr_f32(p->cpu.mem, wide_play + 0x1dcu, 0.0f);
+    mem_wr_f32(p->cpu.mem, wide_play + 0x1f0u, 0.78539816f); // 45 deg base horizontal FOV
+    mem_wr32(p->cpu.mem, list_va + 0u, wide_play);
+    mem_wr32(p->cpu.mem, 0x00991834u, 1024u);
+    mem_wr32(p->cpu.mem, 0x00991838u, 768u);
+    atomic_store(&p->wide_game_w, 1366);
+    ww2_hooks_pre_render(p);
+    CHECK(mem_rd32(p->cpu.mem, 0x00991834u) == 1366u && p->screen_w == 1366,
+          "PlayGui widens windowSize.x to 1366 in-game");
+    float wide_fov = mem_rd_f32(p->cpu.mem, wide_play + 0x1dcu);
+    CHECK(wide_fov > 57.0f && wide_fov < 59.0f, "PlayGui Hor+ mForceFOV widens 45 deg -> ~57.8 deg");
+
+    // Switch back to MainMenuGui -> must snap cleanly back to 1024x768!
+    mem_wr32(p->cpu.mem, list_va + 0u, root_va);
+    mem_wr32(p->cpu.mem, root_va + 0x08u, name_menu);
+    ww2_hooks_pre_render(p);
+    CHECK(mem_rd32(p->cpu.mem, 0x00991834u) == 1024u && p->screen_w == 1024,
+          "MainMenuGui snaps windowSize.x cleanly back to 1024");
 }
 
 int main(void) {

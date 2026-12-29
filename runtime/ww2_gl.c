@@ -34,6 +34,7 @@
 #include <GL/gl.h>
 #include <GL/glext.h>
 extern void ww2_android_gl_ensure_context(void);
+extern void ww2_android_gl_ensure_fbo(int w, int h);
 extern void ww2_android_gl_swap_buffers(WWProcess* p);
 extern void ww2_android_gl_bind_game_fbo(void);
 #endif
@@ -467,6 +468,12 @@ GL_FN(w_glViewport) {
         p->screen_h = h;
 #ifndef WW_ANDROID_APP
         if (w != g_gl_w || h != g_gl_h) gl_resize_fbo(w, h);
+#else
+        if (w != g_gl_w || h != g_gl_h) {
+            g_gl_w = w;
+            g_gl_h = h;
+            ww2_android_gl_ensure_fbo(w, h);
+        }
 #endif
     }
     glViewport(x, y, w, h);

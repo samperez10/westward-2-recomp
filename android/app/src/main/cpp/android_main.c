@@ -268,6 +268,7 @@ typedef struct {
     atomic_int cam_pad_dx;
     atomic_int cam_pad_dy;
     atomic_int cam_speed_pct;
+    atomic_int wide_game_w;
     atomic_int load_stage;
 
     // EGL / GLES2 state owned strictly by game_thread_main:
@@ -578,6 +579,14 @@ void ww2_android_gl_bind_game_fbo(void) {
     }
 }
 
+void ww2_android_gl_ensure_fbo(int w, int h) {
+    if (g_app.dpy == EGL_NO_DISPLAY || g_app.ctx == EGL_NO_CONTEXT) return;
+    if (w < 64 || h < 64 || w > 2048 || h > 2048) return;
+    if (g_app.fbo_w != w || g_app.fbo_h != h) {
+        create_or_resize_game_fbo(w, h);
+    }
+}
+
 static void compute_viewport(int vw, int vh, int gw, int gh, bool fill, int ime_px,
                              int* ox, int* oy, int* ow, int* oh) {
     if (vw <= 0 || vh <= 0) { *ox = 0; *oy = 0; *ow = 1; *oh = 1; return; }
@@ -864,6 +873,7 @@ static void* game_thread_main(void* arg) {
                           (int16_t)atomic_load(&g_app.cam_pad_dy));
     int spd = atomic_load(&g_app.cam_speed_pct);
     atomic_store(&p->cam_speed_pct, spd > 0 ? spd : 45);
+    atomic_store(&p->wide_game_w, atomic_load(&g_app.wide_game_w));
 
     if (!ww_process_load_image(p, img_buf, img_sz)) {
         free(img_buf);
@@ -1126,6 +1136,46 @@ Java_com_westward2_recomp_MainActivity_nativeSetCameraSpeed(JNIEnv* env, jobject
     int clamped = (pct < 15) ? 15 : ((pct > 100) ? 100 : (int)pct);
     atomic_store(&g_app.cam_speed_pct, clamped);
     if (g_app.proc) atomic_store(&g_app.proc->cam_speed_pct, clamped);
+}
+
+JNIEXPORT void JNICALL
+Java_com_westward2_recomp_MainActivity_nativeSetWideGameWidth(JNIEnv* env, jobject thiz, jint width) {
+    (void)env; (void)thiz;
+    int w = (int)width;
+    if (w < 1024) w = 0;
+    else if (w > 1600) w = 1600;
+    w &= ~1;
+    atomic_store(&g_app.wide_game_w, w);
+    if (g_app.proc) atomic_store(&g_app.proc->wide_game_w, w);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_westward2_recomp_MainActivity_nativeGetGameWidth(JNIEnv* env, jobject thiz) {
+    (void)env; (void)thiz;
+    if (!g_app.proc || !atomic_load(&g_app.proc_alive)) return 1024;
+    return (jint)(g_app.proc->screen_w > 0 ? g_app.proc->screen_w : 1024);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_westward2_recomp_MainActivity_nativeGetImeText(JNIEnv* env, jobject thiz) {
+    (void)thiz;
+    if (!g_app.proc || !atomic_load(&g_app.proc_alive)) {
+        return (*env)->NewStringUTF(env, "");
+    }
+    return (*env)->NewStringUTF(env, g_app.proc->ime_text);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_westward2_recomp_MainActivity_nativeIsPointInImeBox(JNIEnv* env, jobject thiz, jfloat vx, jfloat vy) {
+    (void)env; (void)thiz;
+    WWProcess* p = g_app.proc;
+    if (!p || !atomic_load(&g_app.proc_alive) || !p->ime_visible) return JNI_FALSE;
+    int32_t gx = 0, gy = 0;
+    if (!map_view_to_game(vx, vy, &gx, &gy)) return JNI_FALSE;
+    const int32_t pad = 18;
+    bool hit = (gx >= p->ime_x - pad) && (gx <= p->ime_x + p->ime_w + pad) &&
+               (gy >= p->ime_y - pad) && (gy <= p->ime_y + p->ime_h + pad);
+    return hit ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jint JNICALL

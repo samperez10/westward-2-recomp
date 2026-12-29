@@ -20,7 +20,7 @@ import android.widget.TextView
  * Minimal, unobtrusive right-edge Quick Menu for Westward II on Android.
  * Matches Westward II's frontier-wood & parchment HUD aesthetic with concentric radii,
  * tactile 0.96 press feedback, and reduced-motion-safe 150ms drawer transitions:
- *   1. Display: FIT 4:3 / FILL
+ *   1. View: Wide 16:9 / Full Wide / Classic 4:3 (in-game Hor+ widescreen, menus always 4:3)
  *   2. Touch Pad: ON / OFF
  *   3. Cam Speed: Slow / Normal / Fast
  *   4. Audio: ON / MUTED
@@ -31,12 +31,12 @@ import android.widget.TextView
  */
 class WwQuickMenuOverlay(
     context: Context,
-    initialAspectFill: Boolean = false,
+    initialViewMode: Int = 0,      // 0 = Wide 16:9 (1366), 1 = Full Wide (device), 2 = Classic 4:3
     initialTouchPad: Boolean = true,
     initialCamSpeedLevel: Int = 1, // 0 = Slow (28), 1 = Normal (45), 2 = Fast (70)
     initialMuted: Boolean = false,
     initialShowFps: Boolean = false,
-    private val onToggleAspect: (Boolean) -> Unit,
+    private val onCycleViewMode: (Int) -> Unit,
     private val onToggleTouchPad: (Boolean) -> Unit,
     private val onCycleCamSpeed: (Int) -> Unit,
     private val onToggleMute: (Boolean) -> Unit,
@@ -46,7 +46,7 @@ class WwQuickMenuOverlay(
     private val onRequestExit: () -> Unit
 ) : FrameLayout(context) {
 
-    private var aspectFill = initialAspectFill
+    private var viewMode = initialViewMode.coerceIn(0, 2)
     private var touchPadEnabled = initialTouchPad
     private var camSpeedLevel = initialCamSpeedLevel.coerceIn(0, 2)
     private var muted = initialMuted
@@ -56,7 +56,7 @@ class WwQuickMenuOverlay(
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var tabView: TextView
     private lateinit var drawerView: LinearLayout
-    private lateinit var btnAspect: TextView
+    private lateinit var btnViewMode: TextView
     private lateinit var btnTouchPad: TextView
     private lateinit var btnCamSpeed: TextView
     private lateinit var btnMute: TextView
@@ -68,6 +68,12 @@ class WwQuickMenuOverlay(
 
     private fun dp(v: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
+
+    private fun viewModeLabel(): String = when (viewMode) {
+        1 -> "View: Full Wide"
+        2 -> "View: Classic 4:3"
+        else -> "View: Wide 16:9"
+    }
 
     private fun camSpeedLabel(): String = when (camSpeedLevel) {
         0 -> "Cam Speed: Slow"
@@ -126,10 +132,10 @@ class WwQuickMenuOverlay(
         }
         drawerView.addView(header)
 
-        btnAspect = makeItem(if (aspectFill) "Display: FILL" else "Display: FIT 4:3") {
-            aspectFill = !aspectFill
-            btnAspect.text = if (aspectFill) "Display: FILL" else "Display: FIT 4:3"
-            onToggleAspect(aspectFill)
+        btnViewMode = makeItem(viewModeLabel()) {
+            viewMode = (viewMode + 1) % 3
+            btnViewMode.text = viewModeLabel()
+            onCycleViewMode(viewMode)
         }
         btnTouchPad = makeItem(if (touchPadEnabled) "Touch Pad: ON" else "Touch Pad: OFF") {
             touchPadEnabled = !touchPadEnabled
@@ -164,7 +170,7 @@ class WwQuickMenuOverlay(
             onRequestExit()
         }
 
-        drawerView.addView(btnAspect)
+        drawerView.addView(btnViewMode)
         drawerView.addView(btnTouchPad)
         drawerView.addView(btnCamSpeed)
         drawerView.addView(btnMute)

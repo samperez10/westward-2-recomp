@@ -56,18 +56,23 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             System.loadLibrary("westward2")
         }
 
-        private const val STATE_IME_VISIBLE = 1 shl 0
-        private const val STATE_IME_NUMERIC = 1 shl 1
-        private const val STATE_QUIT        = 1 shl 2
-        private const val STATE_IN_GAME     = 1 shl 3
-        private const val STATE_FIRST_FRAME = 1 shl 5
+        private const val STATE_IME_VISIBLE  = 1 shl 0
+        private const val STATE_IME_NUMERIC  = 1 shl 1
+        private const val STATE_QUIT         = 1 shl 2
+        private const val STATE_IN_GAME      = 1 shl 3
+        private const val STATE_FIRST_FRAME  = 1 shl 5
+        private const val STATE_PLACING_BLDG = 1 shl 6
 
         private const val PREFS_NAME = "westward2_prefs"
-        private const val PREF_ASPECT_FILL = "aspect_fill"
+        private const val PREF_VIEW_MODE = "view_mode"
         private const val PREF_TOUCH_PAD = "touch_pad_enabled"
         private const val PREF_CAM_SPEED = "cam_speed_level"
         private const val PREF_MUTED = "muted"
         private const val PREF_SHOW_FPS = "show_fps"
+
+        private const val VIEW_WIDE_16_9  = 0 // 1366x768 in-game Hor+, 1024x768 menus
+        private const val VIEW_FULL_WIDE  = 1 // device-aspect up to 1600x768 in-game Hor+, 1024x768 menus
+        private const val VIEW_CLASSIC_43 = 2 // 1024x768 everywhere
 
         private val CAM_SPEED_PCT = intArrayOf(28, 45, 70) // Slow, Normal, Fast
 
@@ -82,6 +87,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private lateinit var gameView: GameSurfaceView
     private lateinit var touchControls: WwTouchControlsOverlay
+    private lateinit var floatingImeBar: WwFloatingImeBar
     private lateinit var quickMenu: WwQuickMenuOverlay
     private lateinit var fpsBadge: TextView
     private var splashOverlay: View? = null
@@ -93,14 +99,21 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var splashFadingOut = false
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private var aspectFill = false
+    private var viewMode = VIEW_WIDE_16_9
+    private var currentGameWidth = 1024
     private var touchPadEnabled = true
     private var showFps = false
     private var shiftArmed = false
     private var shiftHeld = false
     private var orderArmed = false
     private var orderHeld = false
-    private var imeShown = false
+    private var placingBuilding = false
+    private var placePreviewX = 0f
+    private var placePreviewY = 0f
+    private var imeFieldFocused = false
+    private var imeNumeric = false
+    private var keyboardVisible = false
+    private var imeBottomPx = 0
     private var activityPaused = false
     private var fatalShown = false
     private var stallDialogShowing = false
@@ -111,11 +124,13 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     // Multi-touch 3D RTS gesture state machine for Westward II:
     //   - Left-Thumb 360° Compass Pad -> Independent Torque MoveManager camera panning
     //   - 1-finger tap/drag           -> Native Left-Mouse (select, command, lasso box-select)
+    //                                    or hover-only preview while placing a building!
     //   - 2-finger pinch in/out       -> Native WM_MOUSEWHEEL 3D camera zoom
     //   - 2-finger drag               -> Native SPACE + mouse drag 3D camera free rotate
     //   - 2-finger quick tap          -> Native Right-Click (cancel/secondary order)
     private enum class GestureMode {
-        IDLE, ONE_FINGER_LMB, ONE_FINGER_RMB, TWO_FINGER_PENDING, TWO_FINGER_ROTATE, TWO_FINGER_PINCH
+        IDLE, ONE_FINGER_LMB, ONE_FINGER_RMB, ONE_FINGER_PLACE_PREVIEW,
+        TWO_FINGER_PENDING, TWO_FINGER_ROTATE, TWO_FINGER_PINCH
     }
     private var gestureMode = GestureMode.IDLE
     private var primaryPtrId = MotionEvent.INVALID_POINTER_ID
@@ -185,17 +200,53 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
             val wantIme = (st and STATE_IME_VISIBLE) != 0
             val wantNum = (st and STATE_IME_NUMERIC) != 0
-            if (wantIme != imeShown || (wantIme && gameView.numericMode != wantNum)) {
-                imeShown = wantIme
+            if (wantIme != imeFieldFocused || (wantIme && wantNum != imeNumeric)) {
+                imeFieldFocused = wantIme
+                imeNumeric = wantNum
                 gameView.numericMode = wantNum
-                if (wantIme) showSoftKeyboard() else hideSoftKeyboard()
+                if (wantIme) {
+                    openFloatingIme()
+                } else {
+                    closeFloatingIme(hideSoftInput = true)
+                }
+            }
+
+            // Sync active gameplay resolution (1024 in menus <-> 1366/wide in PlayGui) for touch pad layout
+            val gw = nativeGetGameWidth().coerceIn(1024, 1600)
+            if (gw != currentGameWidth) {
+                currentGameWidth = gw
+                touchControls.updateLayoutForAspect(false, gw.toFloat() / 768f)
+            }
+
+            // Sync active 3D building placement mode (PlayGui attached ghost at 0x0088ba38)
+            val nowPlacing = (st and STATE_PLACING_BLDG) != 0 && (st and STATE_IN_GAME) != 0
+            if (nowPlacing != placingBuilding) {
+                placingBuilding = nowPlacing
+                touchControls.setPlacingBuilding(nowPlacing)
+                if (nowPlacing) {
+                    // Nudge the newly picked building ghost to center of 3D playfield so it
+                    // pops cleanly into view instead of sitting hidden under the bottom Build bar.
+                    val cx = gameView.width * 0.5f
+                    val cy = gameView.height * 0.44f
+                    if (cx > 0f && cy > 0f) {
+                        placePreviewX = cx
+                        placePreviewY = cy
+                        lastX = cx
+                        lastY = cy
+                        nativeMouseMove(cx, cy, true)
+                    }
+                }
             }
 
             // Show touch controls STRICTLY inside active PlayGui gameplay!
-            val showPad = touchPadEnabled && (st and STATE_IN_GAME) != 0 && !imeShown
+            val showPad = touchPadEnabled && (st and STATE_IN_GAME) != 0 && !imeFieldFocused
             val wantVis = if (showPad) View.VISIBLE else View.GONE
             if (touchControls.visibility != wantVis) {
-                if (wantVis != View.VISIBLE) touchControls.resetAll()
+                if (wantVis != View.VISIBLE) {
+                    touchControls.setPlacingBuilding(false)
+                    placingBuilding = false
+                    touchControls.resetAll()
+                }
                 touchControls.visibility = wantVis
             }
 
@@ -232,14 +283,15 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         WindowCompat.setDecorFitsSystemWindows(window, false)
 
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val savedAspectFill = prefs.getBoolean(PREF_ASPECT_FILL, false)
+        val savedViewMode = prefs.getInt(PREF_VIEW_MODE, VIEW_WIDE_16_9).coerceIn(0, 2)
         val savedTouchPad = prefs.getBoolean(PREF_TOUCH_PAD, true)
         val savedCamSpeed = prefs.getInt(PREF_CAM_SPEED, 1).coerceIn(0, 2)
         val savedMuted = prefs.getBoolean(PREF_MUTED, false)
         showFps = prefs.getBoolean(PREF_SHOW_FPS, false)
-        aspectFill = savedAspectFill
+        viewMode = savedViewMode
         touchPadEnabled = savedTouchPad
-        nativeSetAspectFill(savedAspectFill)
+        nativeSetAspectFill(false) // Never stretch! Widescreen uses true native Hor+ resolution.
+        applyViewMode(savedViewMode)
         nativeSetCameraSpeed(CAM_SPEED_PCT[savedCamSpeed])
         nativeSetMuted(savedMuted)
 
@@ -263,7 +315,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             context = this,
             onCameraPadVec = { dx, dy ->
                 nativeSetCameraPadVec(dx, dy)
-                if ((dx != 0 || dy != 0) && gestureMode == GestureMode.ONE_FINGER_LMB) {
+                if ((dx != 0 || dy != 0) &&
+                    (gestureMode == GestureMode.ONE_FINGER_LMB || gestureMode == GestureMode.ONE_FINGER_PLACE_PREVIEW)
+                ) {
                     nativeMouseMove(lastX, lastY, true)
                 }
             },
@@ -282,11 +336,49 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             onHeroTap = {
                 nativeKey(0x70, true) // VK_F1
                 nativeKey(0x70, false)
+            },
+            onPlaceConfirmTap = {
+                val px = if (placePreviewX > 0f) placePreviewX else gameView.width * 0.5f
+                val py = if (placePreviewY > 0f) placePreviewY else gameView.height * 0.44f
+                nativeMouseMove(px, py, true)
+                nativeMouseButton(BTN_LEFT, true, px, py, false)
+                mainHandler.postDelayed({
+                    nativeMouseButton(BTN_LEFT, false, px, py, false)
+                }, 40L)
+            },
+            onPlaceCancelTap = {
+                val px = if (placePreviewX > 0f) placePreviewX else gameView.width * 0.5f
+                val py = if (placePreviewY > 0f) placePreviewY else gameView.height * 0.44f
+                nativeMouseMove(px, py, true)
+                nativeMouseButton(BTN_RIGHT, true, px, py, false)
+                mainHandler.postDelayed({
+                    nativeMouseButton(BTN_RIGHT, false, px, py, false)
+                }, 40L)
             }
         ).apply {
-            updateLayoutForAspect(savedAspectFill)
+            updateLayoutForAspect(false, computeWideTargetWidth(savedViewMode).coerceAtLeast(1024).toFloat() / 768f)
         }
         root.addView(touchControls, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+
+        floatingImeBar = WwFloatingImeBar(
+            context = this,
+            onSendChar = { ch -> nativeChar(ch) },
+            onSendKey = { vk, down -> nativeKey(vk, down) },
+            onSubmitDone = {
+                keyboardVisible = false
+                nativeSetImeInset(0)
+                applyImmersiveMode()
+            },
+            onDismissOnly = {
+                keyboardVisible = false
+                nativeSetImeInset(0)
+                applyImmersiveMode()
+            }
+        )
+        root.addView(floatingImeBar, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.MATCH_PARENT
         ))
@@ -323,16 +415,16 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         quickMenu = WwQuickMenuOverlay(
             context = this,
-            initialAspectFill = savedAspectFill,
+            initialViewMode = savedViewMode,
             initialTouchPad = savedTouchPad,
             initialCamSpeedLevel = savedCamSpeed,
             initialMuted = savedMuted,
             initialShowFps = showFps,
-            onToggleAspect = { fill ->
-                aspectFill = fill
-                prefs.edit().putBoolean(PREF_ASPECT_FILL, fill).apply()
-                nativeSetAspectFill(fill)
-                touchControls.updateLayoutForAspect(fill)
+            onCycleViewMode = { mode ->
+                val idx = mode.coerceIn(0, 2)
+                viewMode = idx
+                prefs.edit().putInt(PREF_VIEW_MODE, idx).apply()
+                applyViewMode(idx)
             },
             onToggleTouchPad = { enabled ->
                 touchPadEnabled = enabled
@@ -368,8 +460,22 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         applyImmersiveMode()
 
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+            val imeVisibleNow = insets.isVisible(WindowInsetsCompat.Type.ime())
             val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
-            nativeSetImeInset(imeBottom)
+            imeBottomPx = imeBottom
+            keyboardVisible = imeVisibleNow && imeBottom > 0
+            floatingImeBar.updateImeBottomInset(imeBottom)
+            if (keyboardVisible) {
+                nativeSetImeInset(imeBottom + floatingImeBar.getBarHeightPx())
+            } else {
+                // User dismissed keyboard via Back / keyboard chevron: close floating bar cleanly
+                // while leaving Torque's edit box focused so tapping the box again reopens it!
+                if (floatingImeBar.isOpen()) {
+                    floatingImeBar.close(hideSoftInput = false)
+                }
+                nativeSetImeInset(0)
+                applyImmersiveMode()
+            }
             insets
         }
 
@@ -379,10 +485,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     quickMenu.closeDrawer()
                     return
                 }
-                if (imeShown) {
-                    hideSoftKeyboard()
-                    nativeKey(0x1B, true)
-                    nativeKey(0x1B, false)
+                if (keyboardVisible || floatingImeBar.isOpen()) {
+                    closeFloatingIme(hideSoftInput = true)
                     return
                 }
                 val st = nativeGetUiState()
@@ -727,14 +831,45 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
+    private fun computeWideTargetWidth(mode: Int): Int {
+        return when (mode) {
+            VIEW_CLASSIC_43 -> 0
+            VIEW_FULL_WIDE -> {
+                val dm = resources.displayMetrics
+                val lw = max(dm.widthPixels, dm.heightPixels).toFloat()
+                val lh = minOf(dm.widthPixels, dm.heightPixels).toFloat().coerceAtLeast(1f)
+                val target = ((lw / lh) * 768f).toInt().coerceIn(1280, 1600)
+                target and 1.inv()
+            }
+            else -> 1366 // VIEW_WIDE_16_9: true 16:9 Hor+ widescreen in-game, crisp 4:3 in menus
+        }
+    }
+
+    private fun applyViewMode(mode: Int) {
+        val targetW = computeWideTargetWidth(mode)
+        nativeSetWideGameWidth(targetW)
+        val effW = if (targetW > 1024) targetW else 1024
+        if (::touchControls.isInitialized) {
+            touchControls.updateLayoutForAspect(false, effW.toFloat() / 768f)
+        }
+    }
+
     private fun isInPillarboxMargin(x: Float): Boolean {
-        if (aspectFill) return false
         val vw = gameView.width.toFloat()
         val vh = gameView.height.toFloat()
         if (vw <= 0f || vh <= 0f) return false
-        val gameW = minOf(vw, vh * (4f / 3f))
+        val gameAspect = currentGameWidth.toFloat() / 768f
+        val gameW = minOf(vw, vh * gameAspect)
         val margin = (vw - gameW) * 0.5f
         return margin > 8f && (x < margin || x > vw - margin)
+    }
+
+    private fun isInPlayfieldForPlacement(y: Float): Boolean {
+        val vh = gameView.height.toFloat()
+        if (vh <= 0f) return true
+        val ny = y / vh
+        // Top HUD bar (Menu/Store/Town/Quests) is ny < 0.075; bottom Build/Minimap HUD is ny > 0.72
+        return ny in 0.075f..0.72f
     }
 
     // ---- Multi-Touch Westward II 3D RTS Gesture Controller ----
@@ -758,7 +893,14 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 lastY = ev.y
                 val useShift = shiftArmed || shiftHeld
                 val useOrder = orderArmed || orderHeld
-                if (useOrder) {
+                if (placingBuilding && !useOrder && isInPlayfieldForPlacement(lastY)) {
+                    // Safe 2-step building placement: dragging on the 3D playfield moves the ghost
+                    // blueprint smoothly WITHOUT sending BTN_LEFT (zero accidental deployments!).
+                    gestureMode = GestureMode.ONE_FINGER_PLACE_PREVIEW
+                    placePreviewX = lastX
+                    placePreviewY = lastY
+                    nativeMouseMove(lastX, lastY, true)
+                } else if (useOrder) {
                     gestureMode = GestureMode.ONE_FINGER_RMB
                     nativeMouseMove(lastX, lastY, true)
                     nativeMouseButton(BTN_RIGHT, true, lastX, lastY, useShift)
@@ -771,10 +913,12 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
             MotionEvent.ACTION_POINTER_DOWN -> {
                 if (ev.pointerCount == 2) {
-                    // Never drop an active settler dotted-line drag if the 2nd finger
+                    // Never drop an active settler dotted-line or blueprint drag if the 2nd finger
                     // accidentally brushed the black pillarbox margin near the touch controls!
                     val newIdx = ev.actionIndex
-                    if ((gestureMode == GestureMode.ONE_FINGER_LMB || gestureMode == GestureMode.ONE_FINGER_RMB) &&
+                    if ((gestureMode == GestureMode.ONE_FINGER_LMB ||
+                         gestureMode == GestureMode.ONE_FINGER_RMB ||
+                         gestureMode == GestureMode.ONE_FINGER_PLACE_PREVIEW) &&
                         isInPillarboxMargin(ev.getX(newIdx))
                     ) {
                         return true
@@ -806,6 +950,16 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         if (idx >= 0) {
                             lastX = ev.getX(idx)
                             lastY = ev.getY(idx)
+                            nativeMouseMove(lastX, lastY, true)
+                        }
+                    }
+                    GestureMode.ONE_FINGER_PLACE_PREVIEW -> {
+                        val idx = ev.findPointerIndex(primaryPtrId)
+                        if (idx >= 0) {
+                            lastX = ev.getX(idx)
+                            lastY = ev.getY(idx)
+                            placePreviewX = lastX
+                            placePreviewY = lastY
                             nativeMouseMove(lastX, lastY, true)
                         }
                     }
@@ -880,9 +1034,16 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 val usedLmb = (gestureMode == GestureMode.ONE_FINGER_LMB)
                 val usedRmb = (gestureMode == GestureMode.ONE_FINGER_RMB)
+                val tapX = lastX
+                val tapY = lastY
                 releaseAllGestures()
                 if (usedLmb || usedRmb) touchControls.disarmShiftIfOneShot()
                 if (usedRmb) touchControls.disarmOrderIfOneShot()
+                // Reopen Fix: if user closed the keyboard earlier and just tapped the focused
+                // edit box again, Torque keeps STATE_IME_VISIBLE=true -> reopen floating IME!
+                if (usedLmb && imeFieldFocused && !keyboardVisible && nativeIsPointInImeBox(tapX, tapY)) {
+                    openFloatingIme()
+                }
             }
         }
         return true
@@ -966,17 +1127,22 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         else -> 0
     }
 
-    // ---- Soft Keyboard / Dialogs / JNI Callbacks ----
+    // ---- Soft Keyboard / Floating IME Bar / Dialogs / JNI Callbacks ----
 
-    private fun showSoftKeyboard() {
-        gameView.requestFocus()
-        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-        imm.showSoftInput(gameView, InputMethodManager.SHOW_IMPLICIT)
+    private fun openFloatingIme() {
+        val currentText = nativeGetImeText()
+        floatingImeBar.open(currentText, imeNumeric)
+        if (imeBottomPx > 0) {
+            floatingImeBar.updateImeBottomInset(imeBottomPx)
+            nativeSetImeInset(imeBottomPx + floatingImeBar.getBarHeightPx())
+        }
     }
 
-    private fun hideSoftKeyboard() {
-        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-        imm.hideSoftInputFromWindow(gameView.windowToken, 0)
+    private fun closeFloatingIme(hideSoftInput: Boolean) {
+        floatingImeBar.close(hideSoftInput)
+        keyboardVisible = false
+        nativeSetImeInset(0)
+        applyImmersiveMode()
     }
 
     private fun confirmExitDialog() {
@@ -1087,8 +1253,12 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 • ROT (Rotate Arrow): Rotate 3D building before placing (R)
                 • HERO (Sheriff Star): Jump camera to Hero / cycle Heroes (F1)
 
+                BUILDING PLACEMENT (2-STEP SAFE TOUCH)
+                • Select a building -> drag with 1 finger to position the ghost blueprint (zero accidental placement!)
+                • Tap ROT to rotate rotatable structures, then tap gold PLACE (✓) to deploy or red CANCEL (✕) to cancel.
+
                 QUICK MENU (RIGHT EDGE TAB ‹)
-                • Switch FIT 4:3 / FILL display, adjust Cam Speed (Slow / Normal / Fast), toggle Touch Pad, Audio, FPS counter, or ESC.
+                • Switch View (Wide 16:9 / Full Wide / Classic 4:3 — menus always stay unstretched 4:3!), adjust Cam Speed (Slow / Normal / Fast), toggle Touch Pad, Audio, FPS counter, or ESC.
 
                 EXTERNAL MOUSE & KEYBOARD
                 • Full USB/Bluetooth mouse (left/right click, wheel zoom) and keyboard (WASD/Arrows, Space+Drag rotate, R rotate building, B build menu, F1-F6 hotkeys) supported automatically.
@@ -1119,6 +1289,10 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private external fun nativeChar(ch: Int)
     private external fun nativeSetCameraPadVec(dx: Int, dy: Int)
     private external fun nativeSetCameraSpeed(pct: Int)
+    private external fun nativeSetWideGameWidth(width: Int)
+    private external fun nativeGetGameWidth(): Int
+    private external fun nativeGetImeText(): String
+    private external fun nativeIsPointInImeBox(vx: Float, vy: Float): Boolean
     private external fun nativeGetLoadProgress(): Int
     private external fun nativeGetFrameCount(): Long
     private external fun nativeGetFpsX10(): Int

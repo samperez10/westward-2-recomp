@@ -223,6 +223,7 @@ typedef struct WWProcess {
     bool ime_numeric;
     uint32_t ime_box_va;
     int32_t ime_x, ime_y, ime_w, ime_h;
+    char ime_text[256];
     uint64_t last_menu_frame;
     uint64_t last_gameplay_frame;
     bool in_gameplay_gui;
@@ -230,6 +231,9 @@ typedef struct WWProcess {
     char root_gui_name[64];
     char top_gui_name[64];
     int32_t canvas_layers;
+
+    // In-game Hor+ widescreen target width (0 = Classic 4:3 1024x768; e.g. 1366 = 16:9 Wide)
+    atomic_int wide_game_w;
 
     // Last error message
     char last_error[384];

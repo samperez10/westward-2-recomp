@@ -319,7 +319,8 @@ void ww_inject_mouse_move(WWProcess* p, int32_t gx, int32_t gy, bool touching) {
     int32_t sh = p->screen_h > 0 ? p->screen_h : WW_SCREEN_H;
     // On pure touch release, silently park the idle pointer at screen center so Torque's
     // PC mouse edge-scroll (PlayGui::handleCameraMove) never stays latched at an edge!
-    if (!touching && p->touch_mode && !p->hw_mouse_active) {
+    // Skip center-park while placing a building blueprint so the ghost stays right where aimed.
+    if (!touching && p->touch_mode && !p->hw_mouse_active && !p->placing_building) {
         gx = sw / 2;
         gy = sh / 2;
     }
@@ -396,6 +397,9 @@ static uint32_t vk_to_scancode(uint32_t vk) {
         case 0x25u: return 0x4Bu | 0x100u; // LEFT
         case 0x27u: return 0x4Du | 0x100u; // RIGHT
         case 0x28u: return 0x50u | 0x100u; // DOWN
+        case 0x24u: return 0x47u | 0x100u; // HOME
+        case 0x23u: return 0x4Fu | 0x100u; // END
+        case 0x2Eu: return 0x53u | 0x100u; // DELETE
         default: return 0u;
     }
 }
@@ -486,6 +490,9 @@ bool ww_process_init(WWProcess* p, uint8_t* arena, const char* assets_dir,
     p->mouse_y = WW_SCREEN_H / 2;
     p->cursor_visible = true;
     p->btn_down_paced_frame = UINT64_MAX;
+    const char* wide_env = getenv("WW2_WIDE_WIDTH");
+    int wide_w = wide_env ? atoi(wide_env) : 0;
+    atomic_store(&p->wide_game_w, (wide_w >= 1024 && wide_w <= 1600) ? wide_w : 0);
     ww2_hooks_reset();
     g_ww2_last_va = 0u;
     g_ww2_last_dll = NULL;
@@ -1547,12 +1554,14 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
         if (!strcmp(sym, "GetCursorPos")) {
             uint32_t pt_va = arg_u32(c, 0);
             if (pt_va) {
+                int32_t sw = p->screen_w > 0 ? p->screen_w : WW_SCREEN_W;
+                int32_t sh = p->screen_h > 0 ? p->screen_h : WW_SCREEN_H;
                 int32_t x = p->mouse_x, y = p->mouse_y;
-                if (p->touch_mode && !p->touch_down && !p->hw_mouse_active) {
+                if (p->touch_mode && !p->touch_down && !p->hw_mouse_active && !p->placing_building) {
                     if (x < 24) x = 24;
-                    if (x > WW_SCREEN_W - 25) x = WW_SCREEN_W - 25;
+                    if (x > sw - 25) x = sw - 25;
                     if (y < 24) y = 24;
-                    if (y > WW_SCREEN_H - 25) y = WW_SCREEN_H - 25;
+                    if (y > sh - 25) y = sh - 25;
                 }
                 mem_wr32(c->mem, pt_va + 0u, (uint32_t)x);
                 mem_wr32(c->mem, pt_va + 4u, (uint32_t)y);
@@ -1719,6 +1728,11 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
                 uint32_t wp   = mem_rd32(c->mem, msg_va + 8u);
                 uint32_t lp   = mem_rd32(c->mem, msg_va + 12u);
                 ww_call_guest_stdcall4(p, p->wndproc_va, hwnd, msg, wp, lp);
+                // Immediately override any PC mouse edge-scroll latched by PlayGui::onMouseMove
+                // during or after lasso-box drags near the left/right edges in pure touch mode!
+                if (msg == 0x0200u || msg == 0x0201u || msg == 0x0202u) {
+                    ww2_hooks_apply_camera_pad(p);
+                }
             }
             ret_stdcall(c, 1, 0u);
             return true;
