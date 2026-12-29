@@ -65,7 +65,7 @@ target_compile_options(ww2_lifted PRIVATE ${WW_COMMON_CFLAGS})
 set_target_properties(ww2_lifted PROPERTIES LINK_INTERFACE_MULTIPLICITY 2)
 
 add_library(ww2_core INTERFACE)
-target_link_libraries(ww2_core INTERFACE ww2_lifted ww2_runtime)
+target_link_libraries(ww2_core INTERFACE "-Wl,--start-group" ww2_lifted ww2_runtime "-Wl,--end-group")
 
 option(WW_BUILD_ANDROID_APK "Build Android JNI shared library" OFF)
 

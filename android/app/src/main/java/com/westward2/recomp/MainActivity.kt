@@ -302,7 +302,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             holder.addCallback(this@MainActivity)
             onImeChar = { ch -> nativeChar(ch) }
             onImeKey = { vk, down -> nativeKey(vk, down) }
-            onImeDone = { hideSoftKeyboard() }
+            onImeDone = { closeFloatingIme(hideSoftInput = true) }
             setOnTouchListener { _, ev -> handleTouchEvent(ev) }
             setOnGenericMotionListener { _, ev -> handleGenericMotion(ev) }
         }
