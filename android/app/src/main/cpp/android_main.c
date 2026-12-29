@@ -45,8 +45,8 @@ extern void close_gl4es(void);
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  "WW2Android", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "WW2Android", __VA_ARGS__)
 
-/* Expected VFS asset opens before first rendered frame (calibrated on host) */
-#define WW2_EXPECTED_BOOT_ASSETS 48
+/* Expected VFS asset opens before first visible frame (calibrated on host) */
+#define WW2_EXPECTED_BOOT_ASSETS 80
 
 /* ---- Dynamic raw libGLESv2.so table (isolated from gl4es symbols) ---- */
 typedef struct {
@@ -923,7 +923,7 @@ Java_com_westward2_recomp_MainActivity_nativeSetHwMouse(JNIEnv* env, jobject thi
     atomic_store(&g_app.hw_mouse_active, a);
     if (g_app.proc) {
         g_app.proc->hw_mouse_active = a;
-        if (a) g_app.proc->touch_mode = false;
+        g_app.proc->touch_mode = !a;
     }
 }
 
@@ -992,11 +992,13 @@ Java_com_westward2_recomp_MainActivity_nativeGetLoadProgress(JNIEnv* env, jobjec
             stage = 5;
             pct = 100;
         } else if (stage == 4) {
-            pct = 95;
+            int f = (int)p->frame_count;
+            if (f > 15) f = 15;
+            pct = 86 + (f * 12) / 15;
         } else {
             int loaded = atomic_load(&p->boot_assets_loaded);
-            int span = (loaded * 70) / WW2_EXPECTED_BOOT_ASSETS;
-            if (span > 70) span = 70;
+            int span = (loaded * 65) / WW2_EXPECTED_BOOT_ASSETS;
+            if (span > 65) span = 65;
             pct = 20 + span;
             if (loaded > 0 && stage < 3) stage = 3;
         }
@@ -1009,7 +1011,15 @@ Java_com_westward2_recomp_MainActivity_nativeGetFrameCount(JNIEnv* env, jobject 
     (void)env; (void)thiz;
     if (!atomic_load(&g_app.proc_alive) || !g_app.proc) return -1;
     if (atomic_load(&g_app.in_messagebox)) return -2;
-    return (jlong)g_app.proc->frame_count;
+    WWProcess* p = g_app.proc;
+    uint64_t hb = p->frame_count;
+    // During synchronous 3D level loading (LoadingGui / GameLoadingGui), active VFS opens
+    // prove the game thread is making forward progress even between SwapBuffers calls.
+    if (strcmp(p->root_gui_name, "LoadingGui") == 0 ||
+        strcmp(p->root_gui_name, "GameLoadingGui") == 0) {
+        hb += (uint64_t)atomic_load(&p->vfs_io_ops);
+    }
+    return (jlong)hb;
 }
 
 JNIEXPORT jint JNICALL

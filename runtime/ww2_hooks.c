@@ -79,6 +79,21 @@ void ww2_hooks_reset(void) {
     g_last_canvas_summary[0] = '\0';
 }
 
+/* Called right before GuiCanvas::renderFrame (0x00581d70) so Torque never draws
+ * a stray software arrow/glove cursor on Frame 1 or after script showCursor(true)
+ * calls when running in pure touch mode. */
+void ww2_hooks_pre_render(WWProcess* p) {
+    if (!p || !p->cpu.mem) return;
+    uint8_t* mem = p->cpu.mem;
+    uint32_t canvas_va = mem_rd32(mem, WW2_VA_CANVAS_PTR);
+    if (!va_readable(canvas_va, 0x104u)) return;
+    if (p->touch_mode && !p->hw_mouse_active) {
+        mem_wr8(mem, canvas_va + 0xfdu, 0u);
+    } else if (p->hw_mouse_active) {
+        mem_wr8(mem, canvas_va + 0xfdu, 1u);
+    }
+}
+
 void ww2_hooks_tick(WWProcess* p) {
     if (!p || !p->cpu.mem) return;
     if (!g_trace_gui_checked) {

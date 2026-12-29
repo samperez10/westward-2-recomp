@@ -221,7 +221,13 @@ void ww2_gl_present(WWProcess* p) {
 
 #ifdef WW_ANDROID_APP
     ww2_android_gl_swap_buffers(p);
-    p->first_nonblack_presented = true;
+    ww2_hooks_tick(p);
+    // Wait until GuiCanvas is live and past the initial black fade-in frames so
+    // the startup splash cross-fades cleanly into a visible frame (no black flash).
+    if (!p->first_nonblack_presented && p->root_gui_name[0] != '\0' && p->frame_count >= 15) {
+        p->first_nonblack_presented = true;
+        atomic_store(&p->boot_stage, 5);
+    }
 #else
     if (g_ready && p->on_present) {
         bool do_rb = !p->headless_no_readback && g_frame && g_raw_read &&
@@ -244,9 +250,8 @@ void ww2_gl_present(WWProcess* p) {
             p->on_present(p->cb_user, NULL, g_gl_w, g_gl_h);
         }
     }
-#endif
-
     ww2_hooks_tick(p);
+#endif
 
     if (atomic_load(&p->quit_requested) || (p->max_frames > 0 && p->frame_count >= p->max_frames)) {
         ww2_exit_unwind(p, 0);

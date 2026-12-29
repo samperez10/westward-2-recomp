@@ -68,6 +68,9 @@ void recomp_dispatch_external(CpuContext* ctx, uint32_t va) {
 
 void recomp_dispatch(CpuContext* ctx, uint32_t va) {
     g_ww2_last_va = va;
+    if (__builtin_expect(va == 0x00581d70u, 0)) {
+        ww2_hooks_pre_render((WWProcess*)ctx);
+    }
     if (__builtin_expect(va - WW2_EXE_IMAGE_BASE < WW2_EXE_IMAGE_SIZE, 1)) {
         ww2_exe_dispatch(ctx, va);
     } else {

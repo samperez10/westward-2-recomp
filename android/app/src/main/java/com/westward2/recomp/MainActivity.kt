@@ -1,5 +1,6 @@
 package com.westward2.recomp
 
+import android.animation.ValueAnimator
 import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -9,6 +10,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
@@ -26,6 +28,7 @@ import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.View
 import android.view.WindowManager
+import android.view.animation.LinearInterpolator
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -81,6 +84,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var splashOverlay: View? = null
     private var splashProgressBar: WesternProgressBar? = null
     private var splashStatusLabel: TextView? = null
+    private var splashPulseAnim: ValueAnimator? = null
+    private var splashDotTick = 0
     private var displayedProgress = 0f
     private var splashFadingOut = false
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -144,19 +149,32 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     4 -> "Preparing 3D world"
                     else -> "Ready!"
                 }
-                splashStatusLabel?.text = "$stageText... $pctInt%"
+                splashDotTick = (splashDotTick + 1) % 24
+                val dots = when {
+                    stage >= 5 -> ""
+                    splashDotTick < 6 -> "."
+                    splashDotTick < 12 -> ".."
+                    splashDotTick < 18 -> "..."
+                    else -> ".."
+                }
+                splashStatusLabel?.text = if (stage >= 5) "Ready! 100%" else "$stageText$dots  $pctInt%"
 
                 if ((st and STATE_FIRST_FRAME) != 0) {
                     splashFadingOut = true
                     val sp = splashOverlay
+                    val bar = splashProgressBar
+                    val pulse = splashPulseAnim
                     mainHandler.postDelayed({
                         splashOverlay = null
                         splashProgressBar = null
                         splashStatusLabel = null
-                        sp?.animate()?.alpha(0f)?.setDuration(240)?.withEndAction {
+                        splashPulseAnim = null
+                        sp?.animate()?.alpha(0f)?.setDuration(280)?.withEndAction {
+                            bar?.stopAnimation()
+                            pulse?.cancel()
                             sp.visibility = View.GONE
                         }?.start()
-                    }, 120)
+                    }, 160)
                 }
             }
 
@@ -364,6 +382,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         nativeStart(assets, saveDir.absolutePath)
 
         if ((nativeGetUiState() and STATE_FIRST_FRAME) != 0) {
+            splashProgressBar?.stopAnimation()
+            splashPulseAnim?.cancel()
+            splashPulseAnim = null
             splashOverlay?.visibility = View.GONE
             splashOverlay = null
             splashProgressBar = null
@@ -374,31 +395,46 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun buildStartupSplash(): View {
+        val dp = resources.displayMetrics.density
         val container = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#120B05"))
             isClickable = true
         }
+        val backdrop = FrontierSplashBackdrop(this)
+        container.addView(backdrop, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
         }
-        val dp = resources.displayMetrics.density
+
         val logo = ImageView(this).apply {
             setImageResource(R.drawable.ic_ww2_fg)
             scaleType = ImageView.ScaleType.FIT_CENTER
         }
-        col.addView(logo, LinearLayout.LayoutParams((196 * dp).toInt(), (196 * dp).toInt()))
+        col.addView(logo, LinearLayout.LayoutParams((180 * dp).toInt(), (180 * dp).toInt()))
+
+        val subtitle = TextView(this).apply {
+            text = "HEROES OF THE FRONTIER"
+            setTextColor(Color.parseColor("#FFD9B372"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            letterSpacing = 0.22f
+            typeface = Typeface.create("serif", Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(0, (2 * dp).toInt(), 0, (12 * dp).toInt())
+        }
+        col.addView(subtitle)
 
         val bar = WesternProgressBar(this)
         splashProgressBar = bar
-        col.addView(bar, LinearLayout.LayoutParams((256 * dp).toInt(), (18 * dp).toInt()).apply {
-            topMargin = (10 * dp).toInt()
-        })
+        col.addView(bar, LinearLayout.LayoutParams((280 * dp).toInt(), (18 * dp).toInt()))
 
         val label = TextView(this).apply {
-            text = "Loading Westward II binary... 5%"
+            text = "Loading Westward II binary.  5%"
             setTextColor(Color.parseColor("#FFF7E9CE"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             setPadding(0, (10 * dp).toInt(), 0, 0)
@@ -411,23 +447,109 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.CENTER
         ))
+
+        // Smooth 60fps breathing lantern glow & gentle emblem float (cancelled on dismiss)
+        val pulse = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 2200L
+            repeatMode = ValueAnimator.REVERSE
+            repeatCount = ValueAnimator.INFINITE
+            addUpdateListener { anim ->
+                val v = anim.animatedValue as Float
+                backdrop.setGlowPulse(v)
+                val sc = 0.985f + 0.03f * v
+                logo.scaleX = sc
+                logo.scaleY = sc
+            }
+            start()
+        }
+        splashPulseAnim = pulse
         return container
+    }
+
+    private class FrontierSplashBackdrop(context: Context) : View(context) {
+        private var glowPulse = 0f
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val auraPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        fun setGlowPulse(v: Float) {
+            glowPulse = v
+            invalidate()
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            if (w > 0 && h > 0) {
+                val radius = max(w, h) * 0.72f
+                bgPaint.shader = RadialGradient(
+                    w * 0.5f, h * 0.45f, radius,
+                    intArrayOf(
+                        Color.parseColor("#FF29160A"),
+                        Color.parseColor("#FF140A04"),
+                        Color.parseColor("#FF080402")
+                    ),
+                    floatArrayOf(0f, 0.55f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+            }
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+            canvas.drawRect(0f, 0f, w, h, bgPaint)
+            val cx = w * 0.5f
+            val cy = h * 0.43f
+            val r = (minOf(w, h) * (0.34f + 0.05f * glowPulse)).coerceAtLeast(16f)
+            val alpha = (34 + (26 * glowPulse).toInt()).coerceIn(0, 255)
+            auraPaint.shader = RadialGradient(
+                cx, cy, r,
+                Color.argb(alpha, 245, 185, 76),
+                Color.TRANSPARENT,
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawCircle(cx, cy, r, auraPaint)
+        }
     }
 
     private class WesternProgressBar(context: Context) : View(context) {
         private var progress = 0.05f
+        private var shimmerPhase = 0f
         private val rect = RectF()
         private val fillRect = RectF()
         private val sheenRect = RectF()
         private val troughPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#FF2A180B"); style = Paint.Style.FILL
+            color = Color.parseColor("#FF261409"); style = Paint.Style.FILL
         }
         private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#FFC89B54"); style = Paint.Style.STROKE; strokeWidth = 3f
+            color = Color.parseColor("#FFD2A35A"); style = Paint.Style.STROKE; strokeWidth = 3f
         }
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#44FFF8DC"); style = Paint.Style.FILL
+        }
+        private val shimmerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val tipGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#BBFFF4C2"); style = Paint.Style.FILL
+        }
+        private val shimmerAnim = ValueAnimator.ofFloat(-0.35f, 1.35f).apply {
+            duration = 1350L
+            interpolator = LinearInterpolator()
+            repeatCount = ValueAnimator.INFINITE
+            addUpdateListener { anim ->
+                shimmerPhase = anim.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
+
+        fun stopAnimation() {
+            shimmerAnim.cancel()
+        }
+
+        override fun onDetachedFromWindow() {
+            shimmerAnim.cancel()
+            super.onDetachedFromWindow()
         }
 
         fun setProgress(p: Float) {
@@ -443,8 +565,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             if (w > 0 && h > 0) {
                 fillPaint.shader = LinearGradient(
                     0f, 0f, w.toFloat(), 0f,
-                    Color.parseColor("#FFC47A1E"),
-                    Color.parseColor("#FFF7D168"),
+                    Color.parseColor("#FFB96E18"),
+                    Color.parseColor("#FFF9D870"),
                     Shader.TileMode.CLAMP
                 )
             }
@@ -458,13 +580,32 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             rect.set(2f, 2f, w - 2f, h - 2f)
             canvas.drawRoundRect(rect, r, r, troughPaint)
             val pad = 4f
-            val fw = (w - pad * 2f).coerceAtLeast(0f) * progress
+            val innerW = (w - pad * 2f).coerceAtLeast(0f)
+            val fw = innerW * progress
             if (fw >= 4f) {
                 val fr = (h - pad * 2f) * 0.5f
                 fillRect.set(pad, pad, pad + fw, h - pad)
                 canvas.drawRoundRect(fillRect, fr, fr, fillPaint)
+
+                // Top specular highlight
                 sheenRect.set(pad + 2f, pad + 1f, (pad + fw - 2f).coerceAtLeast(pad + 2f), pad + (h - pad * 2f) * 0.42f)
                 canvas.drawRoundRect(sheenRect, fr * 0.5f, fr * 0.5f, sheenPaint)
+
+                // Sweeping golden shimmer band across filled bar
+                val sx = pad + innerW * shimmerPhase
+                val band = innerW * 0.28f
+                shimmerPaint.shader = LinearGradient(
+                    sx - band, 0f, sx + band, h,
+                    intArrayOf(Color.TRANSPARENT, Color.parseColor("#99FFFBE0"), Color.TRANSPARENT),
+                    floatArrayOf(0f, 0.5f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+                canvas.drawRoundRect(fillRect, fr, fr, shimmerPaint)
+
+                // Soft glowing leading edge while loading
+                if (progress < 0.99f) {
+                    canvas.drawCircle(pad + fw - fr * 0.4f, h * 0.5f, fr * 0.65f, tipGlowPaint)
+                }
             }
             canvas.drawRoundRect(rect, r, r, borderPaint)
         }
@@ -499,6 +640,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(uiPollRunnable)
+        splashProgressBar?.stopAnimation()
+        splashPulseAnim?.cancel()
+        splashPulseAnim = null
         if (isFinishing) {
             nativeShutdown()
         } else {
@@ -522,7 +666,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     // ---- Hardware Mouse / Trackpad / Stylus ----
 
     private fun handleGenericMotion(ev: MotionEvent): Boolean {
-        if ((ev.source and InputDevice.SOURCE_CLASS_POINTER) == 0) return false
+        // Strictly match real USB/Bluetooth mice (never touchscreen/stylus hover!)
+        if (!ev.isFromSource(InputDevice.SOURCE_MOUSE)) return false
         nativeSetHwMouse(true)
         return when (ev.actionMasked) {
             MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_HOVER_ENTER -> {

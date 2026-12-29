@@ -203,6 +203,7 @@ typedef struct WWProcess {
     // Boot progress (drives Android startup splash bar)
     atomic_int boot_stage;
     atomic_int boot_assets_loaded;
+    atomic_ullong vfs_io_ops;
 
     // Lifecycle
     atomic_bool quit_requested;
@@ -367,6 +368,7 @@ void ww_call_guest_stdcall4(WWProcess* p, uint32_t fn_va, uint32_t a0, uint32_t 
 
 // Engine hooks & UI state introspection (runtime/ww2_hooks.c)
 void     ww2_hooks_reset(void);
+void     ww2_hooks_pre_render(WWProcess* p);
 void     ww2_hooks_tick(WWProcess* p);
 uint32_t ww_get_ui_state(WWProcess* p);
 

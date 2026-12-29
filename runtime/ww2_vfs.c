@@ -42,6 +42,10 @@ static void str_to_lower(const char* src, char* dst, size_t cap) {
 
 typedef struct {
     uint8_t* buf;
+    const uint8_t* ro_buf;
+#ifdef WW_ANDROID_APP
+    AAsset* asset;
+#endif
     size_t size;
     size_t pos;
 } WWMemCookie;
@@ -52,9 +56,20 @@ static int mem_read_fn(void* cookie, char* dst, int n) {
     if (n <= 0 || mc->pos >= mc->size) return 0;
     size_t avail = mc->size - mc->pos;
     if ((size_t)n > avail) n = (int)avail;
-    memcpy(dst, mc->buf + mc->pos, (size_t)n);
-    mc->pos += (size_t)n;
-    return n;
+    const uint8_t* src = mc->ro_buf ? mc->ro_buf : mc->buf;
+    if (src) {
+        memcpy(dst, src + mc->pos, (size_t)n);
+        mc->pos += (size_t)n;
+        return n;
+    }
+#ifdef WW_ANDROID_APP
+    if (mc->asset) {
+        int r = AAsset_read(mc->asset, dst, (size_t)n);
+        if (r > 0) mc->pos += (size_t)r;
+        return r > 0 ? r : 0;
+    }
+#endif
+    return 0;
 }
 static fpos_t mem_seek_fn(void* cookie, fpos_t off, int whence) {
     WWMemCookie* mc = (WWMemCookie*)cookie;
@@ -65,11 +80,22 @@ static fpos_t mem_seek_fn(void* cookie, fpos_t off, int whence) {
     else return -1;
     if (np < 0) np = 0;
     if ((size_t)np > mc->size) np = (int64_t)mc->size;
+#ifdef WW_ANDROID_APP
+    if (!mc->ro_buf && !mc->buf && mc->asset) {
+        off64_t r = AAsset_seek64(mc->asset, (off64_t)np, SEEK_SET);
+        if (r < 0) return -1;
+        mc->pos = (size_t)r;
+        return (fpos_t)mc->pos;
+    }
+#endif
     mc->pos = (size_t)np;
     return (fpos_t)mc->pos;
 }
 static int mem_close_fn(void* cookie) {
     WWMemCookie* mc = (WWMemCookie*)cookie;
+#ifdef WW_ANDROID_APP
+    if (mc->asset) AAsset_close(mc->asset);
+#endif
     free(mc->buf);
     free(mc);
     return 0;
@@ -83,6 +109,19 @@ static FILE* vfs_open_mem_buf(uint8_t* buf, size_t size) {
     if (!f) { free(buf); free(mc); }
     return f;
 }
+#ifdef WW_ANDROID_APP
+static FILE* vfs_open_android_asset(AAsset* asset, size_t size) {
+    WWMemCookie* mc = (WWMemCookie*)calloc(1, sizeof(WWMemCookie));
+    if (!mc) { AAsset_close(asset); return NULL; }
+    mc->asset = asset;
+    // Zero-copy mmap pointer directly into uncompressed APK asset (noCompress)!
+    mc->ro_buf = (const uint8_t*)AAsset_getBuffer(asset);
+    mc->size = size;
+    FILE* f = funopen(mc, mem_read_fn, NULL, mem_seek_fn, mem_close_fn);
+    if (!f) { AAsset_close(asset); free(mc); }
+    return f;
+}
+#endif
 #else
 static ssize_t mem_read_fn(void* cookie, char* dst, size_t n) {
     WWMemCookie* mc = (WWMemCookie*)cookie;
@@ -484,18 +523,15 @@ FILE* ww_vfs_open_read(WWProcess* p, const char* win_path, size_t* out_size) {
     }
     if (!e || e->is_dir) return NULL;
     atomic_fetch_add(&p->boot_assets_loaded, 1);
+    atomic_fetch_add(&p->vfs_io_ops, 1);
 
 #ifdef WW_ANDROID_APP
     if (p->android_asset_mgr && strncmp(e->real_path, "ww2/", 4) == 0) {
-        AAsset* a = AAssetManager_open((AAssetManager*)p->android_asset_mgr, e->real_path, AASSET_MODE_BUFFER);
+        AAsset* a = AAssetManager_open((AAssetManager*)p->android_asset_mgr, e->real_path, AASSET_MODE_RANDOM);
         if (!a) return NULL;
-        size_t sz = (size_t)AAsset_getLength(a);
-        uint8_t* buf = (uint8_t*)malloc(sz ? sz : 1);
-        if (!buf) { AAsset_close(a); return NULL; }
-        if (sz) AAsset_read(a, buf, sz);
-        AAsset_close(a);
+        size_t sz = (size_t)AAsset_getLength64(a);
         if (out_size) *out_size = sz;
-        return vfs_open_mem_buf(buf, sz);
+        return vfs_open_android_asset(a, sz);
     }
 #endif
     FILE* f = fopen(e->real_path, "rb");
